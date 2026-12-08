@@ -1,15 +1,18 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { api, parseErrorMessage } from "../api";
 import type { Workspace } from "../api";
 
 export function useWorkspaces(reportError: (m: string) => void) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
 
+  const revision = useRef(0);
   const reloadWorkspaces = useCallback(async () => {
+    const request = ++revision.current;
     try {
-      setWorkspaces(await api.listWorkspaces());
+      const rows = await api.listWorkspaces();
+      if (request === revision.current) setWorkspaces(rows);
     } catch (err) {
-      reportError(parseErrorMessage(err));
+      if (request === revision.current) reportError(parseErrorMessage(err));
     }
   }, [reportError]);
 

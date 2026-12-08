@@ -1,11 +1,11 @@
 //! Kill switch: process-wide flag consulted before every MCP request.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 /// Global pause flag. When set, every tool call is denied before any
 /// workspace lookup or execution.
-#[derive(Default)]
-pub struct PauseFlag(AtomicBool);
+#[derive(Clone, Default)]
+pub struct PauseFlag(Arc<AtomicBool>);
 
 impl PauseFlag {
     pub fn is_paused(&self) -> bool {
@@ -36,6 +36,16 @@ impl Flag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clones_share_the_same_authoritative_flag() {
+        let f=PauseFlag::default();
+        let clone=f.clone();
+        clone.set(true);
+        assert!(f.is_paused());
+        f.set(false);
+        assert!(!clone.is_paused());
+    }
 
     #[test]
     fn defaults_to_not_paused() {

@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Screen capture</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 14px system-ui, sans-serif; color: CanvasText; background: Canvas; }
+    [hidden] { display: none !important; }
+    #status { margin: 12px; overflow-wrap: anywhere; }
+    #link-error { margin: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid #b42318; color: #b42318; font-size: 13px; overflow-wrap: anywhere; }
+    @media (prefers-color-scheme: dark) {
+      #link-error { border-color: #ff8c8c; color: #ff8c8c; }
+    }
+    #links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 12px 12px; }
+    #toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 4px; }
+    #dimensions { margin-inline-end: auto; font-size: 12px; opacity: .8; }
+    button { font: inherit; color: inherit; background: transparent; border: 1px solid GrayText; border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+    button.link-btn { font-size: 13px; padding: 5px 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+    #viewport { max-height: 70vh; overflow: auto; overscroll-behavior: contain; border-radius: 8px; background: Canvas; }
+    #screenshot { display: block; width: 100%; height: auto; }
+    #viewport[data-mode="actual"] #screenshot { width: auto; max-width: none; }
+  </style>
+</head>
+<body>
+  <p id="status" role="status">Waiting for screenshot from ChatGPT…</p>
+  <p id="link-error" role="alert" hidden></p>
+  <div id="links" hidden></div>
+  <div id="viewer" hidden>
+    <div id="toolbar">
+      <span id="dimensions"></span>
+      <button id="fit" type="button" aria-pressed="true">Fit</button>
+      <button id="actual" type="button" aria-pressed="false">Actual size</button>
+    </div>
+    <div id="viewport" data-mode="fit" tabindex="0" aria-label="Screenshot preview">
+      <img id="screenshot" alt="Captured screen">
+    </div>
+  </div>
+  <script>
+    (() => {
+      'use strict';
+      const host = window.parent;
+      const status = document.getElementById('status');
+      const linkError = document.getElementById('link-error');
+      const links = document.getElementById('links');
+      const viewer = document.getElementById('viewer');
+      const viewport = document.getElementById('viewport');
+      const screenshot = document.getElementById('screenshot');
+      const dimensions = document.getElementById('dimensions');
+      const fit = document.getElementById('fit');
+      const actual = document.getElementById('actual');
+      let initialized = false, loading = false, rendered = false, disposed = false;
+      let poll, timeout, observer, lastSize = '', nextRequestId = 2;
+      const pendingRequests = new Map();
+      const renderedLinks = new Set();
+
+      function send(method, params) {
+        if (!disposed && host !== window) host.postMessage({jsonrpc:'2.0',method,params}, '*');
+      }
+      function request(method, params, timeoutMs = 10000) {
+        if (disposed || host === window) {
+          return Promise.reject(new Error('No MCP host bridge is available to open external links.'));
+        }
+        const id = nextRequestId++;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingRequests.delete(id);
+            reject(new Error('Host timed out handling ' + method + '.'));
+          }, timeoutMs);
+          pendingRequests.set(id, { resolve, reject, timer });
+          try {
+            host.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+          } catch (err) {
+            clearTimeout(timer);
+            pendingRequests.delete(id);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      }
+      function resize() {
+        if (disposed) return;
+        const width = Math.ceil(document.documentElement.clientWidth);
+        const height = Math.ceil(document.body.getBoundingClientRect().height);
+        const size = width + ':' + height;
+        if (height > 0 && size !== lastSize) {
+          lastSize = size;
+          send('ui/notifications/size-changed', {width,height});
+        }
+      }
+      function stopWaiting() { clearInterval(poll); clearTimeout(timeout); }
+      function inform(message) {
+        if (!disposed && !rendered) {status.textContent = message; resize();}
+      }
+      function showLinkError(message) {
+        if (disposed) return;
+        linkError.textContent = message;
+        linkError.hidden = false;
+        resize();
+      }
+      function clearLinkError() {
+        if (disposed || linkError.hidden) return;
+        linkError.textContent = '';
+        linkError.hidden = true;
+        resize();
+      }
+      function validateHttpUrl(raw) {
+        const trimmed = typeof raw === 'string' ? raw.trim() : '';
+        if (!trimmed) return { ok: false, message: 'Cannot open an empty URL.' };
+        if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+          return { ok: false, message: 'URL contains invalid control characters.' };
+        }
+        let parsed;
+        try {
+          parsed = new URL(trimmed);
+        } catch (_) {
+          return { ok: false, message: 'The link is not a valid http(s) URL.' };
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { ok: false, message: 'Blocked unsupported or unsafe URL scheme "' + parsed.protocol + '". Only http: and https: links are allowed.' };
+        }
+        return { ok: true, url: parsed.toString() };
+      }
+      async function openExternal(raw) {
+        if (disposed) return false;
+        const check = validateHttpUrl(raw);
+        if (!check.ok) {
+          showLinkError('Cannot open link: ' + check.message);
+          return false;
+        }
+        const url = check.url;
+        try {
+          if (typeof window.openai?.openExternal === 'function') {
+            await Promise.resolve().then(() => window.openai.openExternal({ href: url }));
+            clearLinkError();
+            return true;
+          }
+          if (host !== window) {
+            await request('ui/open-link', { url });
+            clearLinkError();
+            return true;
+          }
+          throw new Error('No MCP host bridge is available to open external links.');
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          showLinkError('Cannot open link (' + url + '): ' + detail);
+          return false;
+        }
+      }
+      function trimTrailingPunctuation(candidate) {
+        let value = candidate;
+        while (value.length > 0) {
+          const last = value[value.length - 1];
+          if ('.,;:!?\'"`'.includes(last)) { value = value.slice(0, -1); continue; }
+          if (last === ')') {
+            const opens = (value.match(/\(/g) || []).length;
+            const closes = (value.match(/\)/g) || []).length;
+            if (closes > opens) { value = value.slice(0, -1); continue; }
+          }
+          if (last === ']') {
+            const opens = (value.match(/\[/g) || []).length;
+            const closes = (value.match(/\]/g) || []).length;
+            if (closes > opens) { value = value.slice(0, -1); continue; }
+          }
+          if (last === '}') {
+            const opens = (value.match(/\{/g) || []).length;
+            const closes = (value.match(/\}/g) || []).length;
+            if (closes > opens) { value = value.slice(0, -1); continue; }
+          }
+          break;
+        }
+        return value;
+      }
+      function renderTextLinks(content) {
+        if (!Array.isArray(content)) return;
+        let added = false;
+        for (const block of content) {
+          if (block?.type !== 'text' || typeof block.text !== 'string') continue;
+          const matches = block.text.match(/https?:\/\/[^\s<>"'`]+/gi);
+          if (!matches) continue;
+          for (const match of matches) {
+            const check = validateHttpUrl(trimTrailingPunctuation(match));
+            if (!check.ok || renderedLinks.has(check.url)) continue;
+            renderedLinks.add(check.url);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'link-btn';
+            btn.setAttribute('data-open-url', check.url);
+            btn.textContent = check.url;
+            btn.title = check.url;
+            links.appendChild(btn);
+            added = true;
+          }
+        }
+        if (added) {
+          links.hidden = false;
+          resize();
+        }
+      }
+      function unwrapResult(payload) {
+        if (!payload || typeof payload !== 'object') return payload;
+        if (payload.toolResult && typeof payload.toolResult === 'object') return payload.toolResult;
+        if (payload.result && typeof payload.result === 'object') return payload.result;
+        return payload;
+      }
+      function setMode(mode) {
+        viewport.dataset.mode = mode;
+        fit.setAttribute('aria-pressed', String(mode === 'fit'));
+        actual.setAttribute('aria-pressed', String(mode === 'actual'));
+        viewport.scrollTop = viewport.scrollLeft = 0;
+        resize();
+      }
+      fit.addEventListener('click', () => setMode('fit'));
+      actual.addEventListener('click', () => setMode('actual'));
+
+      function onDocumentLinkClick(event) {
+        if (disposed || event.defaultPrevented) return;
+        // Sandboxed iframes block native Ctrl/Cmd/Shift+Click new-tab navigation,
+        // so route all primary (non-Alt) clicks and middle-clicks via openExternal.
+        if (event.type === 'click' && (event.button !== 0 || event.altKey)) return;
+        if (event.type === 'auxclick' && event.button !== 1) return;
+        const el = event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+        if (!el) return;
+        const trigger = el.closest('a[href], [data-open-url]');
+        if (!trigger) return;
+        if (trigger.matches('a[href]')) {
+          if (trigger.hasAttribute('download')) return;
+          const href = trigger.getAttribute('href');
+          if (href === null || href.trim().startsWith('#')) return;
+          event.preventDefault();
+          void openExternal(href);
+          return;
+        }
+        const targetUrl = trigger.getAttribute('data-open-url');
+        if (targetUrl !== null) {
+          event.preventDefault();
+          void openExternal(targetUrl);
+        }
+      }
+      document.addEventListener('click', onDocumentLinkClick);
+      document.addEventListener('auxclick', onDocumentLinkClick);
+
+      // A host can deliver the canonical result directly or via the
+      // documented ChatGPT legacy toolResponseMetadata envelope.
+      function receive(rawResult) {
+        const result = unwrapResult(rawResult);
+        if (disposed || loading || rendered || !result || typeof result !== 'object') return;
+        if (result.isError) { inform('Screenshot capture failed.'); return; }
+        renderTextLinks(result.content);
+        const item = Array.isArray(result.content) && result.content.find(b => b?.type === 'image');
+        if (!item) return; // Other host delivery paths may still provide the image.
+        if (item.mimeType !== 'image/png' || typeof item.data !== 'string' ||
+            item.data.length > 48 * 1024 * 1024 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(item.data) || item.data.length % 4 !== 0) {
+          inform('Screenshot image has an invalid or oversized PNG encoding.'); return;
+        }
+        // Check the PNG signature and final IEND without decoding the entire
+        // payload into a second JS string. Browser decoding validates the image.
+        try {
+          const head = atob(item.data.slice(0, 12));
+          const tail = atob(item.data.slice(-20));
+          if (!head.startsWith('\x89PNG\r\n\x1a\n') ||
+              tail.slice(-12, -4) !== '\x00\x00\x00\x00IEND') {
+            inform('Screenshot PNG is incomplete or invalid.'); return;
+          }
+        } catch (_) { inform('Screenshot Base64 data is invalid.'); return; }
+        loading = true;
+        clearTimeout(timeout);
+        screenshot.onload = () => {
+          if (disposed) return;
+          loading = false; rendered = true; stopWaiting();
+          dimensions.textContent = screenshot.naturalWidth + ' × ' + screenshot.naturalHeight + ' px · PNG';
+          status.hidden = true; viewer.hidden = false;
+          resize();
+        };
+        screenshot.onerror = () => {
+          if (disposed) return;
+          loading = false;
+          inform('ChatGPT could not decode or render the screenshot PNG.');
+        };
+        screenshot.src = 'data:image/png;base64,' + item.data;
+      }
+      function legacy(globals = window.openai) {
+        const envelope = globals?.toolResponseMetadata;
+        receive(envelope?.mcp_tool_result);
+        receive(envelope?.call_tool_result);
+        receive(envelope);
+        receive(globals?.toolOutput);
+      }
+      function onGlobals(event) { legacy(event.detail?.globals); legacy(); }
+      function onMessage(event) {
+        if (disposed || event.source !== host || event.data?.jsonrpc !== '2.0') return;
+        const message = event.data;
+        if (message.id !== undefined && !message.method && ('result' in message || 'error' in message)) {
+          if (message.id === 1) {
+            if (message.error) { inform('ChatGPT did not initialize the standard viewer bridge.'); legacy(); return; }
+            if (message.result && !initialized) {
+              initialized = true; send('ui/notifications/initialized'); resize();
+            }
+            return;
+          }
+          const pending = pendingRequests.get(message.id);
+          if (pending) {
+            pendingRequests.delete(message.id);
+            clearTimeout(pending.timer);
+            if (message.error) {
+              pending.reject(new Error(message.error.message || 'Host rejected request.'));
+            } else if (message.result && message.result.isError === true) {
+              const errText = Array.isArray(message.result.content)
+                ? message.result.content.find(c => c?.type === 'text' && typeof c.text === 'string')?.text
+                : undefined;
+              pending.reject(new Error(errText || 'Host refused to open the link.'));
+            } else {
+              pending.resolve(message.result);
+            }
+          }
+        } else if (message.method === 'ui/notifications/tool-result') {
+          receive(message.params);
+        } else if (message.method === 'ui/notifications/tool-cancelled') {
+          inform('Screenshot capture was cancelled.');
+        } else if (message.method === 'ui/resource-teardown' && message.id !== undefined) {
+          host.postMessage({jsonrpc:'2.0',id:message.id,result:{}}, '*');
+          dispose();
+        }
+      }
+      function dispose() {
+        disposed = true; stopWaiting(); observer?.disconnect();
+        for (const pending of pendingRequests.values()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error('Widget disposed.'));
+        }
+        pendingRequests.clear();
+        window.removeEventListener('message', onMessage);
+        window.removeEventListener('openai:set_globals', onGlobals);
+        document.removeEventListener('click', onDocumentLinkClick);
+        document.removeEventListener('auxclick', onDocumentLinkClick);
+        screenshot.onload = screenshot.onerror = null;
+        screenshot.removeAttribute('src');
+      }
+      window.addEventListener('message', onMessage);
+      window.addEventListener('openai:set_globals', onGlobals);
+      if (typeof ResizeObserver === 'function') {
+        observer = new ResizeObserver(resize); observer.observe(document.body);
+      }
+      // Register listeners before handshake; some hosts deliver results early.
+      poll = setInterval(() => legacy(), 500);
+      timeout = setTimeout(() => {
+        clearInterval(poll);
+        inform('No image received yet. If the host does not support image widgets, the tool result may still be available to the assistant.');
+      }, 20000);
+      if (host !== window) host.postMessage({
+        jsonrpc:'2.0',id:1,method:'ui/initialize',
+        params:{protocolVersion:'2026-01-26',appInfo:{name:'Local Workspace Screenshot',version:'2.0.0'},
+          appCapabilities:{availableDisplayModes:['inline']}}
+      }, '*');
+      legacy(); resize();
+    })();
+  </script>
+</body>
+</html>

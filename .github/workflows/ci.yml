@@ -1,0 +1,119 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecars/tailscale-funnel/go.mod
+          cache-dependency-path: sidecars/tailscale-funnel/go.sum
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Frontend typecheck, unit tests, and build
+        run: |
+          npx tsc --noEmit
+          npm test
+          npm run build
+
+      - name: Frontend UX and MCP widget browser verification
+        run: |
+          npm run verify:frontend-ux
+          node scripts/verify-screenshot-viewer.mjs
+
+      - name: Verify skill and Lightpanda contracts
+        run: |
+          npm run validate:skill
+          npm run verify:lightpanda-runtime
+          npm run verify:lightpanda-contract
+
+      - name: Test and build Tailscale Funnel sidecar
+        run: npm run build:sidecar
+
+      - name: Rust workspace library tests
+        run: cargo test --workspace --lib -j 2
+
+      - name: Rust integration tests
+        run: >
+          cargo test -p local-workspace-mcp-manager
+          --test mcp_integration
+          --test browser_mcp_integration
+          --test connection_integration
+          --test connection_state
+          --test screen_capture
+          --test secret_store
+          -j 2
+
+      - name: Build Windows NSIS installer
+        run: npm run tauri build
+
+      - name: Generate SHA-256 checksum and verify bundle constraints
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "target/release/bundle/nsis"
+          $installers = @(Get-ChildItem -Path $nsisDir -Filter *.exe | Sort-Object LastWriteTime -Descending)
+          if ($installers.Count -eq 0) {
+            throw "No NSIS installer found in $nsisDir"
+          }
+          $nsis = $installers[0]
+          $sizeMib = [math]::Round($nsis.Length / 1MB, 2)
+          Write-Host "Built NSIS installer: $($nsis.Name) ($sizeMib MiB)"
+          if ($nsis.Length -ge 100MB) {
+            throw "NSIS installer $($nsis.Name) is $sizeMib MiB; must be below 100 MiB"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nsis.FullName).Hash.ToLowerInvariant()
+          $shaFile = "$($nsis.FullName).sha256"
+          Set-Content -NoNewline -Encoding ascii -LiteralPath $shaFile -Value "$hash  $($nsis.Name)`n"
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.sha256

@@ -106,7 +106,9 @@ pub fn add_workspace(
     state: State<'_, AppState>,
     root_path: String,
     name: Option<String>,
+    profile: Option<workspace_repo::PermissionProfile>,
 ) -> Result<lc_core::models::Workspace, String> {
+    let profile=profile.unwrap_or(workspace_repo::PermissionProfile::ReadOnly);
     let canonical = dunce::canonicalize(&root_path).map_err(|e| {
         err_string(CoreError::new(
             lc_core::error::ErrorCode::InvalidArgument,
@@ -119,7 +121,7 @@ pub fn add_workspace(
             format!("{root_path} is not a directory"),
         )));
     }
-    let ws = workspace_repo::insert_workspace(
+    let ws = workspace_repo::insert_with_profile(
         &state.core.db,
         &name.unwrap_or_else(|| {
             canonical.file_name().map_or_else(
@@ -128,20 +130,31 @@ pub fn add_workspace(
             )
         }),
         &canonical.display().to_string(),
+        profile,
     )
     .map_err(err_string)?;
-    workspace_repo::grant_full_access(&state.core.db, &ws.id).map_err(err_string)?;
     audit_ui(
         &state.core.db,
         Some(&ws.id),
         "add_workspace",
         None,
         Some(&canonical.display().to_string()),
-        None,
+        Some(serde_json::json!({"profile":profile})),
     );
-    workspace_repo::get_workspace(&state.core.db, &ws.id).map_err(err_string)
+    Ok(ws)
 }
 
+#[tauri::command]
+pub fn set_workspace_profile(state:State<'_,AppState>,id:String,profile:workspace_repo::PermissionProfile)->Result<(),String>{
+    if state.core.unrestricted.get() {
+        return Err(settings_err("UNRESTRICTED_ACTIVE","Disable global unrestricted access before applying workspace profiles."));
+    }
+    workspace_repo::apply_profile(&state.core.db,&id,profile).map_err(err_string)?;
+    audit_ui(&state.core.db,Some(&id),"set_workspace_profile",None,None,Some(serde_json::json!({"profile":profile})));
+    Ok(())
+}
+
+/// Lists mounted drive roots so the UI can grant a whole drive in one click.
 #[tauri::command]
 pub fn list_drives() -> Vec<String> {
     ('A'..='Z')
@@ -225,7 +238,11 @@ pub async fn set_paused(
     state: State<'_, AppState>,
     paused: bool,
 ) -> Result<(), String> {
+    let _operation=state.pause_operation.lock().await;
     state.core.pause.set(paused);
+    if paused {state.mcp_diagnostics.computer.stop();}
+    app.state::<TailscaleManager>().publish_status().await;
+    crate::tray::update_paused(&app);
     state.browser.on_pause_changed(paused).await;
     audit_ui(
         &state.core.db,
@@ -236,11 +253,16 @@ pub async fn set_paused(
         None,
     );
     use tauri::Emitter;
-    app.emit("access-paused", paused)
+    app.emit("access-paused", state.core.pause.is_paused())
         .map_err(|e| e.to_string())?;
-    // Keep the tray Pause/Resume label + status line in sync with the UI.
-    crate::tray::update_paused(&app);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn audit_history_page(state: State<'_,AppState>, upper_id: Option<i64>, before: Option<i64>, decision: Option<String>, query: String) -> Result<audit::AuditPage,String> {
+    let core=state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || audit::history_page(&core.db,upper_id,before,decision.as_deref(),&query).map_err(err_string))
+        .await.map_err(|_|settings_err("IO_ERROR","History query worker failed"))?
 }
 
 #[tauri::command]
@@ -277,24 +299,27 @@ pub async fn start_connection(
 /// Stops the funnel connection via the new manager.
 #[tauri::command]
 pub async fn stop_connection(
-    manager: State<'_, TailscaleManager>,
+    manager: State<'_, TailscaleManager>, state: State<'_, AppState>,
 ) -> Result<ConnectionStatus, String> {
+    state.mcp_diagnostics.computer.stop();
     manager.stop().await.map_err(conn_err_string)
 }
 
 /// Stop then start: retries the funnel connection.
 #[tauri::command]
 pub async fn retry_connection(
-    manager: State<'_, TailscaleManager>,
+    manager: State<'_, TailscaleManager>, state: State<'_, AppState>,
 ) -> Result<ConnectionStatus, String> {
+    state.mcp_diagnostics.computer.stop();
     manager.retry().await.map_err(conn_err_string)
 }
 
 /// Rotates the capability secret (restarts when running). Never returns the token.
 #[tauri::command]
 pub async fn rotate_connection_url(
-    manager: State<'_, TailscaleManager>,
+    manager: State<'_, TailscaleManager>, state: State<'_, AppState>,
 ) -> Result<ConnectionStatus, String> {
+    state.mcp_diagnostics.computer.stop();
     manager.rotate_capability().await.map_err(conn_err_string)
 }
 
@@ -304,8 +329,9 @@ pub async fn rotate_connection_url(
 pub async fn reset_tailscale_identity(
     remove_state_dir: bool,
     restart: bool,
-    manager: State<'_, TailscaleManager>,
+    manager: State<'_, TailscaleManager>, state: State<'_, AppState>,
 ) -> Result<ConnectionStatus, String> {
+    state.mcp_diagnostics.computer.stop();
     manager
         .reset_identity(remove_state_dir, restart)
         .await
@@ -331,6 +357,7 @@ pub struct DiagnosticsReport {
     pub paused: bool,
     pub workspace_count: usize,
     pub recent_sidecar_logs: Vec<String>,
+    pub mcp_diagnostics: crate::mcp_diagnostics::McpDiagnosticsSnapshot,
 }
 
 /// FQDN only from states where it is present; never an endpoint URL.
@@ -362,13 +389,42 @@ pub async fn connection_diagnostics(
         paused: status.paused,
         workspace_count,
         recent_sidecar_logs: manager.diagnostics_snapshot().await,
+        mcp_diagnostics: state.mcp_diagnostics.snapshot(),
     })
 }
 
 #[tauri::command]
+pub fn active_execution_tasks(state:State<'_,AppState>)->crate::execution::tasks::TaskSnapshot {
+    state.mcp_diagnostics.tasks.snapshot()
+}
+
+#[tauri::command]
+pub fn cancel_execution_task(state:State<'_,AppState>,id:String)->crate::execution::tasks::CancelResult {
+    let result=state.mcp_diagnostics.tasks.cancel(&id);
+    if result==crate::execution::tasks::CancelResult::Requested {
+        audit_ui(&state.core.db,None,"cancel_execution_task",None,None,Some(serde_json::json!({"task_id":id})));
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn usage_snapshot(state: State<'_, AppState>, hours: u32) -> Result<crate::usage::Snapshot, String> {
+    state.mcp_diagnostics.usage.snapshot(hours).await
+}
+
+#[tauri::command]
+pub async fn monitor_snapshot(state: State<'_, AppState>, hours: u32) -> Result<crate::usage::monitor::MonitorSnapshot, String> {
+    state.mcp_diagnostics.usage.monitor_snapshot(hours).await
+}
+
+#[tauri::command]
+pub async fn session_detail(state: State<'_, AppState>, id: String, before: Option<u64>) -> Result<crate::usage::monitor::SessionDetail, String> {
+    state.mcp_diagnostics.usage.session_detail(id, before).await
+}
+
+#[tauri::command]
 pub fn get_app_settings(app: tauri::AppHandle) -> Result<settings::AppSettings, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    settings::load_app_settings(&dir).map_err(|e| settings_err("SETTINGS_INVALID", e))
+    app.state::<AppState>().agent_settings.read().map_err(|e| settings_err("SETTINGS_INVALID", e.message))
 }
 
 /// Validates then persists application settings; rejects an invalid
@@ -378,14 +434,23 @@ pub fn get_app_settings(app: tauri::AppHandle) -> Result<settings::AppSettings, 
 #[tauri::command]
 pub async fn update_app_settings(
     app: tauri::AppHandle,
-    settings: settings::AppSettings,
+    patch: settings::DesktopSettingsPatch,
 ) -> Result<settings::AppSettings, String> {
-    validate_hostname(&settings.tailscale_hostname)?;
+    if let Some(hostname)=&patch.tailscale_hostname { validate_hostname(hostname)?; }
     let state = app.state::<AppState>();
-    state
-        .agent_settings
-        .save_full(&settings)
-        .map_err(|e| settings_err("SETTINGS_SAVE_FAILED", e.message))?;
+    let _operation=state.settings_operation.lock().await;
+    let previous_scope=state.agent_policy.snapshot().capture_scope;
+    let settings=state.agent_settings.patch_desktop(patch,|previous,next|{
+        if previous.launch_on_startup!=next.launch_on_startup {
+            sync_launch_on_startup(&app,next.launch_on_startup).map_err(|e|CoreError::new(lc_core::error::ErrorCode::IoError,e))?;
+        }
+        Ok(())
+    }).map_err(|e|settings_err("SETTINGS_SAVE_FAILED",e.message))?;
+    // Revocation must not wait for asynchronous browser cleanup.
+    state.core.unrestricted.set(settings.unrestricted_access);
+    if !settings.screen_capture_enabled || previous_scope != settings.capture_scope {state.mcp_diagnostics.computer.stop();}
+    use std::sync::atomic::Ordering;
+    app.state::<crate::UiFlags>().close_to_tray.store(settings.close_to_tray,Ordering::Relaxed);
     // Disabling Browser Automation stops the native HTTP service; enabling
     // is lazy and provisions nothing here.
     state
@@ -395,15 +460,8 @@ pub async fn update_app_settings(
         ))
         .await;
 
-    sync_launch_on_startup(&app, settings.launch_on_startup)?;
-    use std::sync::atomic::Ordering;
-    app.state::<crate::UiFlags>()
-        .close_to_tray
-        .store(settings.close_to_tray, Ordering::Relaxed);
-    // The shared settings controller already synchronized Agent policy after
-    // persistence. Unrestricted execution remains a separate desktop-only flag.
-    state.core.unrestricted.set(settings.unrestricted_access);
-    Ok(settings)
+    // An MCP privacy patch may have landed while browser cleanup awaited.
+    get_app_settings(app.clone())
 }
 
 /// Aligns the OS launch-at-login registration with the saved preference.
@@ -1012,9 +1070,13 @@ mod tests {
         LifecycleHarness {
             state: AppState {
                 core,
+                pause_operation: tokio::sync::Mutex::new(()),
+                settings_operation: tokio::sync::Mutex::new(()),
+                update_operation: tokio::sync::Mutex::new(()),
                 port: 0,
                 agent_policy,
                 agent_settings,
+                mcp_diagnostics: Arc::new(crate::mcp_diagnostics::McpDiagnostics::new()),
                 browser: service.clone(),
                 browser_runtime_manager: runtime,
             },
@@ -1101,4 +1163,121 @@ mod tests {
             "building status must not touch the runtime"
         );
     }
+}
+
+
+// Computer control privileges are ephemeral and only desktop IPC can grant
+// them. The all-windows sentinel enables standing permission, not global input.
+// Never expose start/list/preview administrative operations as MCP tools.
+#[tauri::command]
+pub fn computer_status(state:State<'_,AppState>)->crate::computer_use::Status{
+    if state.core.pause.is_paused()||!state.agent_policy.snapshot().screen_capture_enabled{state.mcp_diagnostics.computer.stop();}
+    state.mcp_diagnostics.computer.status()
+}
+#[tauri::command]
+pub async fn computer_list_windows(state:State<'_,AppState>)->Result<Vec<crate::screen_capture::CaptureTarget>,String>{
+    let (d,c,p)=(state.mcp_diagnostics.clone(),state.core.clone(),state.agent_policy.clone());
+    tokio::task::spawn_blocking(move||d.computer.list_windows(&c,&p)).await.map_err(|e|e.to_string())?.map_err(err_string)
+}
+#[tauri::command]
+pub async fn computer_start_session(state:State<'_,AppState>,manager:State<'_,TailscaleManager>,target_id:String)->Result<crate::computer_use::Status,String>{
+    let (d,c,p)=(state.mcp_diagnostics.clone(),state.core.clone(),state.agent_policy.clone());
+    let generation=d.computer.generation();
+    if !matches!(manager.status().await.state,ConnectionState::Online{..}){return Err(settings_err("COMPUTER_USE_DENIED","Connect MCP before approving a session"));}
+    tokio::task::spawn_blocking(move||if target_id=="all-windows" {d.computer.enable_full(&c,&p,generation)}else{d.computer.start(&c,&p,&target_id,generation)}).await.map_err(|e|e.to_string())?.map_err(err_string)
+}
+// This is a desktop UI action, not an MCP tool. It never grants permission
+// and activates only the still-current selection shown in Settings.
+#[tauri::command]
+pub async fn computer_activate_target(state:State<'_,AppState>,manager:State<'_,TailscaleManager>,activation_id:String)->Result<crate::computer_use::Status,String>{
+    let (d,c,p)=(state.mcp_diagnostics.clone(),state.core.clone(),state.agent_policy.clone());
+    if !matches!(manager.status().await.state,ConnectionState::Online{..}){return Err(settings_err("COMPUTER_USE_DENIED","Connect MCP before activating a target"));}
+    tokio::task::spawn_blocking(move||d.computer.activate_local(&c,&p,&activation_id)).await.map_err(|e|e.to_string())?.map_err(err_string)
+}
+#[tauri::command]
+pub fn computer_stop_session(state:State<'_,AppState>)->crate::computer_use::Status{
+    state.mcp_diagnostics.computer.stop();
+    audit_ui(&state.core.db,None,"computer_session_stop",None,None,None);
+    state.mcp_diagnostics.computer.status()
+}
+#[tauri::command]
+pub fn computer_preview(state:State<'_,AppState>,observation_id:String)->Option<String>{
+    if state.core.pause.is_paused()||!state.agent_policy.snapshot().screen_capture_enabled{state.mcp_diagnostics.computer.stop();return None;}
+    state.mcp_diagnostics.computer.preview(&observation_id)
+}
+
+#[tauri::command]
+pub fn app_version() -> String {
+    crate::updater::current_version().to_string()
+}
+
+#[tauri::command]
+pub async fn check_for_update() -> Result<crate::updater::UpdateInfo, String> {
+    crate::updater::check_for_update()
+        .await
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    expected_tag: Option<String>,
+) -> Result<crate::updater::InstallUpdateResult, String> {
+    use tauri::Emitter;
+
+    let _guard = state.update_operation.try_lock().map_err(|_| {
+        crate::updater::UpdaterError::new(
+            "UPDATE_IN_PROGRESS",
+            "An app update download or installation is already in progress.",
+        )
+        .to_ipc_string()
+    })?;
+
+    let updates_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| {
+            crate::updater::UpdaterError::new(
+                "IO_ERROR",
+                format!("Could not locate app data directory: {e}"),
+            )
+            .to_ipc_string()
+        })?
+        .join("updates");
+
+    let emit_app = app.clone();
+    let result = crate::updater::download_and_install_update(
+        expected_tag,
+        &updates_dir,
+        move |progress| {
+            let _ = emit_app.emit("update-progress", progress);
+        },
+    )
+    .await
+    .map_err(|e| e.to_ipc_string())?;
+
+    audit_ui(
+        &state.core.db,
+        None,
+        "app_update_install",
+        None,
+        Some(&result.installer_name),
+        Some(serde_json::json!({
+            "version": result.version,
+            "release_tag": result.release_tag,
+            "sha256_verified": result.sha256_verified,
+        })),
+    );
+
+    // Give the IPC response a brief moment to settle in the frontend before
+    // exiting cleanly (which triggers ExitRequested teardown so NSIS can
+    // replace the running executable without file locks).
+    let exit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        exit_app.exit(0);
+    });
+
+    Ok(result)
 }

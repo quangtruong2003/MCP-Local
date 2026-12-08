@@ -31,6 +31,9 @@ impl PolicyError {
         Self::new("COMMAND_NOT_ALLOWED", message)
     }
 
+    pub fn cancelled() -> Self {
+        Self::new("COMMAND_CANCELLED", "Command cancelled by the desktop user")
+    }
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::new("INVALID_ARGUMENT", message)
     }
@@ -92,6 +95,7 @@ pub struct ExecutionResult {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub duration_ms: u64,

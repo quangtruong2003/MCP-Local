@@ -8,12 +8,12 @@ There is exactly one MCP doorway to your filesystem: a fail-closed policy pipeli
 
 - The MCP server binds **loopback only** (`127.0.0.1:<ephemeral port>`).
 - A bundled **Tailscale Funnel sidecar** publishes that loopback server to the public internet at `https://<your-hostname>.ts.net` (Funnel requires a one-time tailnet admin enablement: HTTPS certificates + the funnel node attribute).
-- The public URL embeds a **secret capability token**. Funnel is *public ingress* — the secret URL is what protects the endpoint, so treat it like a password: anyone who obtains it can call your MCP connection. Rotate it any time from **Security → Rotate connection URL**.
+- The public URL embeds a **secret capability token**. Funnel is *public ingress* — the secret URL is what protects the endpoint, so treat it like a password: anyone who obtains it can call your MCP connection. Rotate it any time from **Settings → Connection → Rotate connection URL**.
 
 ## Tech stack
 
 - **Shell**: Tauri 2 (Rust) with a system tray (open, start/stop tunnel, pause MCP access, quit), close-to-tray, launch-at-login, start-minimized-to-tray, and single-instance enforcement
-- **UI**: React 18 + TypeScript (strict), styled with Tailwind CSS v4 and vendored shadcn/ui primitives (new-york/zinc, 2px-radius "Quiet Console" tokens); toasts via sonner; bundled Inter Variable / JetBrains Mono Variable fonts; Light/Dark/System theme persisted in settings
+- **UI**: React 18 + TypeScript (strict), styled with Tailwind CSS v4 and vendored shadcn/ui primitives (new-york/zinc, rounded "Quiet Console" tokens); toasts via sonner; bundled Inter Variable / JetBrains Mono Variable fonts; Light/Dark/System theme persisted in settings
 - **Core pipeline**: `crates/core` — the fail-closed policy pipeline (pause → workspace → capability → confinement → sensitive-file deny list → execution) with an append-only SQLite audit log
 
 ## Prerequisites
@@ -54,6 +54,18 @@ Everyday behavior is configurable in **Settings**:
 - **Agent**: Autonomous / Conservative guidance, explicit screen-capture permission, capture scope, and visual-verification preference
 - **Connection**: the Funnel hostname label (changes require a Tailscale identity reset)
 
+The Dashboard includes local Usage and Monitoring analytics (request counts, estimated payload tokens, system resources, connection health and inferred workspace activity sessions). Settings → Diagnostics provides protocol event search, issue filtering and safe-share JSON export. See [Usage analytics](docs/USAGE_ANALYTICS.md) for measurement limits, retention and privacy.
+
+Use Ctrl+K (Cmd+K on a compatible keyboard) to search and navigate app pages. Pause blocks new calls immediately from the dashboard or tray; active non-browser calls may finish. The public Funnel bridge bounds concurrent MCP exchanges to 16 and admits a sustained 10 exchanges/s with a burst of 40; it responds with HTTP 429 when saturated, without blocking its health route. Usage supports CSV and versioned JSON exports.
+
+New roots added through Workspaces default to Read only. Choose a profile (Disabled, Read only, Editor, Developer or Full PowerShell) before adding a folder/drive, or change an existing profile atomically from its card. Onboarding uses Read only. Existing stored permissions are not migrated. Global unrestricted access overrides profiles; disable it to enforce them. Profiles do not restrict already-running commands or access through overlapping roots.
+
+Activity has Live activity (latest 100 decisions) and Audit history (search and page through retained decisions, 50 per page). History queries are read-only and keep an ID anchor while paging; refresh to include newer records. Secondary pages load on demand.
+
+Settings → General → Preferences backup can export and restore five non-sensitive UI and Agent guidance preferences with a preview. It never imports credentials or access grants, and is not a full workspace/database backup. Desktop settings changes use explicit field patches to preserve concurrent Agent privacy changes.
+
+Dashboard → Active commands shows managed command/PowerShell executions, with four admitted workers maximum, advisory matching-active-request warnings, desktop-only individual cancellation and the last 20 in-memory runner results. Cancelling stops the owned process tree, not the app, and does not undo prior side effects. Pause blocks new requests; other kinds of active operations are not cancellable here.
+
 The system tray mirrors the essentials: open the window, start/stop the tunnel, pause/resume MCP access, quit.
 
 ## MCP tool surface
@@ -61,6 +73,10 @@ The system tray mirrors the essentials: open the window, start/stop the tunnel, 
 Forty-five tools are exposed. `get_agent_policy` reports live Agent/Privacy state; `list_workspaces` returns approved workspace ids without absolute paths. The nine workspace-scoped file/execution tools are `list_directory`, `find_files`, `search_text`, `read_file`, `read_files` (≤8 per call), `create_file` (≤10 MB), `apply_patch`, `run_command` (approved basenames: git, cargo, rustc, npm, npx, node, pnpm, yarn, python, python3, pip, go, dotnet), and `run_powershell` (requires the workspace's Full PowerShell mode unless unrestricted access is enabled). `list_capture_targets` and `capture_screen` provide permission-gated visual evidence. Read tools return bounded results (`read_file` returns a ≤256 KB window with a truncation flag) and carry a `revision` (sha256) that `apply_patch` requires as `base_revision`.
 
 `capture_screen` returns one in-memory PNG image block plus dimensions, encoded byte count, and SHA-256 metadata. Screen capture is off by default, has its own permission independent of unrestricted filesystem/execution access, can be limited to windows only, and is always blocked by Pause.
+
+ChatGPT screenshot viewer: the `capture_screen` tool advertises `ui://local-workspace/screenshot-v2.html` (the legacy v1 resource URI still resolves). The self-contained viewer receives standard MCP Apps tool-result notifications or the documented ChatGPT `window.openai.toolResponseMetadata` result envelope, with Fit and Actual size controls. It uses the original ImageContent without duplicating Base64 into metadata or hosting screenshots at public URLs. No external widget network resources are required. Rendering depends on the host forwarding the image and mounting its UI; a successful capture alone does not prove that a particular ChatGPT client rendered the image. Refresh the plugin after installing the new version. Run `node scripts/verify-screenshot-viewer.mjs` for isolated Edge PNG rendering and bridge regression tests.
+
+If ChatGPT reports that it could not load the app, refresh the custom MCP connection and open a new conversation after upgrading. Call `test_screenshot_viewer` first: its small self-contained HTML resource contains no screenshot, external assets or image decoding, only the standard MCP Apps initialization handshake. The visible text distinguishes resource rendering from bridge initialization. Settings → Diagnostics now records `resources_list` and `resource_read` with allowlisted resource labels and a served/not-found flag; unknown URIs are redacted. A successful resource response does not establish successful ChatGPT iframe rendering. Do not treat a tool UI dispatch notification as proof that the client rendered the card.
 
 ## Browser automation
 
@@ -88,7 +104,7 @@ Local build/package commands produce two independently testable artifacts: the L
 ## Security model
 
 - **Loopback-only binding**: the MCP server listens strictly on `127.0.0.1` — never on all interfaces. The only external exposure is the sidecar's outbound HTTPS funnel.
-- **Secret capability URL**: the public endpoint embeds an unguessable capability token; there is no login flow on the endpoint. Rotate it from the Security page if it leaks.
+- **Secret capability URL**: the public endpoint embeds an unguessable capability token; there is no login flow on the endpoint. Rotate it from Settings → Connection if it leaks.
 - **Pause kill switch**: one toggle (UI, tray) suspends all MCP tool calls (`ACCESS_PAUSED`), including `list_workspaces`; UI operations keep working. Pause wins even in unrestricted mode.
 - **Fail-closed pipeline**: every tool invocation passes one pipeline — pause check, workspace lookup, capability gates (`READ_DISABLED`/`WRITE_DISABLED`/`EXECUTE_DISABLED`), path confinement (canonicalized, component-wise containment; symlinks/junctions cannot escape), sensitive-file deny-list, execution policy — then writes exactly one audit row. Any pipeline failure short-circuits to a structured error, and an unrecordable audit row fails the call.
 - **Sensitive-file deny-list**: `.env*`, `*.pem`, `*.key`, `id_rsa*`, `.git/config`, `credentials*`, `*.pfx`, `*.p12`, `secrets.*`, and all of `node_modules/**` are blocked at any depth, for reads and writes alike. Overriding requires unrestricted mode (see below) or a code change.
@@ -140,3 +156,8 @@ cargo test --workspace  # 240+ Rust unit + integration tests
 ```
 
 The integration suites drive the real sidecar spawn/parse pipeline against a fake sidecar fixture — no Tailscale network needed.
+
+
+### Hybrid Windows Computer Use
+
+See [Computer Use guide](docs/COMPUTER_USE.md). Locally approve a temporary session in Settings → Computer Use; Seven MCP tools observe, find and wait for elements, perform visual and native semantic actions, check session readiness and end the approved foreground-window session. Full Access does not grant this dedicated capability. Interactive Windows input qualification is still pending.

@@ -147,6 +147,28 @@ pub fn run_tool_with_capability<T>(
     detail: Option<serde_json::Value>,
     f: impl FnOnce(&Workspace, &Path) -> Result<Audited<T>, CoreError>,
 ) -> Result<T, CoreError> {
+    run_tool_with_policy_snapshot(
+        core,
+        tool,
+        workspace_id,
+        capability,
+        path,
+        detail,
+        |ws, root, _| f(ws, root),
+    )
+}
+
+/// Use a single policy snapshot for capability checks and operation-specific
+/// authorization. A concurrent setting change cannot mix two policy states.
+pub fn run_tool_with_policy_snapshot<T>(
+    core: &CoreServices,
+    tool: &str,
+    workspace_id: &str,
+    capability: RequiredCapability,
+    path: Option<&str>,
+    detail: Option<serde_json::Value>,
+    f: impl FnOnce(&Workspace, &Path, bool) -> Result<Audited<T>, CoreError>,
+) -> Result<T, CoreError> {
     let unrestricted = core.unrestricted.get();
     let detail = if unrestricted {
         mark_unrestricted(detail)
@@ -196,7 +218,7 @@ pub fn run_tool_with_capability<T>(
         }
     };
 
-    let audited = f(&ws, &root);
+    let audited = f(&ws, &root, unrestricted);
     // Op-supplied metadata wins; caller-provided context is the fallback
     // (and the only source on error rows, where the op never ran).
     let (op_path, op_detail) = match &audited {
@@ -205,6 +227,11 @@ pub fn run_tool_with_capability<T>(
             a.detail.clone().or_else(|| detail.clone()),
         ),
         Err(_) => (path, detail),
+    };
+    let op_detail = if unrestricted {
+        mark_unrestricted(op_detail)
+    } else {
+        op_detail
     };
     audit::record_simple(
         &core.db,
@@ -270,6 +297,42 @@ mod tests {
             unrestricted: crate::pause::Flag::default(),
         };
         (core, dir, ws.id)
+    }
+
+    #[test]
+    fn policy_snapshot_and_operation_metadata_preserve_authorization_marker() {
+        let (core, _d, ws) = setup();
+        core.unrestricted.set(true);
+        run_tool_with_policy_snapshot(
+            &core,
+            "run_command",
+            &ws,
+            RequiredCapability::Execute,
+            None,
+            None,
+            |_, _, unrestricted| {
+                core.unrestricted.set(false);
+                assert!(unrestricted);
+                Ok(Audited::new(()).with_detail(serde_json::json!({"duration_ms":1})))
+            },
+        )
+        .unwrap();
+        let events = crate::audit::list_recent(&core.db, 10).unwrap();
+        assert_eq!(events[0].detail.as_ref().unwrap()["unrestricted"], true);
+        assert_eq!(events[0].detail.as_ref().unwrap()["duration_ms"], 1);
+        let err = run_tool_with_policy_snapshot(
+            &core,
+            "run_command",
+            &ws,
+            RequiredCapability::Execute,
+            None,
+            None,
+            |_, _, _| -> Result<Audited<()>, CoreError> {
+                panic!("revoked access must not authorize next call")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExecuteDisabled);
     }
 
     #[test]

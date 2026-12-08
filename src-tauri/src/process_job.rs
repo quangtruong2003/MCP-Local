@@ -33,6 +33,8 @@ impl JobHandle {
         let handle = unsafe { CreateJobObjectW(None, None) }
             .map_err(|e| format!("CreateJobObjectW failed: {e}"))?;
 
+        // Own the handle before configuring it so failure closes it too.
+        let job = Self { handle };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
@@ -49,7 +51,7 @@ impl JobHandle {
         }
         .map_err(|e| format!("SetInformationJobObject failed: {e}"))?;
 
-        Ok(Self { handle })
+        Ok(job)
     }
 
     /// Adds a spawned child process to the job.

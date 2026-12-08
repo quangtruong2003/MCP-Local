@@ -85,6 +85,41 @@ After installing the Skill and configuring the app, verify these manually in Cha
 5. Turn on Pause and repeat a capture request. Confirm `ACCESS_PAUSED` wins.
 6. Disable screen capture again when visual access is no longer needed.
 
+### Image results in ChatGPT
+
+`capture_screen` returns a standard MCP `content` image block (`image/png`)
+followed by a text block containing the existing JSON metadata. It deliberately
+omits `structuredContent` and `outputSchema` for this tool so clients that
+prioritize structured tool output can forward the image to the model. Clients
+that previously read `structuredContent` for screenshots must now parse the
+second `content` text block. Other tools retain their structured outputs.
+
+The local MCP server and HTTP transport preserve the image and text blocks.
+Some ChatGPT app/connector surfaces may still fail to render MCP images even
+without `structuredContent`. Verify the raw `tools/call` response and test in
+the actual ChatGPT conversation before claiming end-to-end success.
+
+In a live Codex Native2 connector call, the result wrapper exposed a text-only
+`content` string alongside `content_items`, which included the PNG item with
+`type: "image"`, `mimeType: "image/png"`, and Base64 `data`. A caller that reads
+only the wrapper's `content` string shows metadata. The ChatGPT host must pass
+the image item to its image-content output channel to display it. That wrapper
+and the conversation renderer are outside this repository.
+
+The upstream Codex report https://github.com/openai/codex/issues/59982
+identifies `CallToolResult::as_function_call_output_payload` in
+`codex-rs/protocol/src/models.rs` as one affected conversion path: it prefers
+`structuredContent` over `content`, hiding an accompanying image from the
+model. OpenAI also describes this ChatGPT connector limitation at
+https://community.openai.com/t/1375446/5. The workaround above retains
+metadata as text and prioritizes image delivery. It cannot resolve a host that
+does not support displaying MCP images at all.
+
+For pixel-level model analysis, use a ChatGPT connector/client that forwards
+MCP image blocks as vision input. An alternative is an explicitly authorized,
+separately configured vision-analysis service that returns textual findings.
+The desktop app does not send screenshots to such a service automatically.
+
 ## What local verification proves
 
 The release gates validate the Skill structure/package, Rust protocol behavior, permission ordering, image-content response, audit privacy, frontend settings build, sidecar tests, and desktop packaging.

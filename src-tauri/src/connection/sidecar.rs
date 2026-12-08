@@ -217,6 +217,12 @@ impl SidecarProcess {
     pub fn recent_diagnostics(&self) -> Vec<String> {
         self.diagnostics.snapshot()
     }
+
+    /// Process id of the sidecar child, for lifecycle diagnostics. No other
+    /// process details are exposed.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|child| child.id())
+    }
 }
 
 impl Drop for SidecarProcess {
@@ -353,6 +359,9 @@ pub fn spawn_sidecar_exe(
             }
         })?;
 
+    record_sidecar_started(&diagnostics, Some(child.id()));
+    // Hold the child (and its pid) in the returned handle; the readers above
+    // own the piped stdio.
     Ok((
         SidecarProcess {
             child: Some(child),
@@ -362,6 +371,16 @@ pub fn spawn_sidecar_exe(
         },
         rx,
     ))
+}
+
+/// Records the sidecar start in the shared diagnostics ring so lifecycle
+/// questions ("did the sidecar spawn? with which pid?") are answerable from
+/// the same redacted snapshot the UI already shows.
+fn record_sidecar_started(diagnostics: &DiagnosticsRing, pid: Option<u32>) {
+    match pid {
+        Some(pid) => diagnostics.push(format!("sidecar started (pid {pid})")),
+        None => diagnostics.push("sidecar started (pid unavailable)".into()),
+    }
 }
 
 #[cfg(test)]

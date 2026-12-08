@@ -265,8 +265,8 @@ async fn browser_tool_discovery_is_exact_native_31() {
     let client = client(port).await;
     let tools = client.list_all_tools().await.unwrap();
 
-    // 53 legacy total - 39 legacy browser + 31 native browser = 45.
-    assert_eq!(tools.len(), 45, "total discovery must move 53 -> 45");
+    // 14 base workspace/agent/capture + 1 UI probe + 10 computer-use + 31 native browser = 56.
+    assert_eq!(tools.len(), 56, "total discovery must include 31 native browser + 25 workspace/agent/computer tools");
 
     let browser_tools: Vec<&rmcp::model::Tool> = tools
         .iter()

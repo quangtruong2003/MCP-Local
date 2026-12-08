@@ -43,6 +43,7 @@ pub fn build(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let stop_tunnel = MenuItem::with_id(app, "stop_tunnel", "Stop tunnel", false, None::<&str>)?;
     let toggle_pause =
         MenuItem::with_id(app, "toggle_pause", "Pause MCP access", true, None::<&str>)?;
+    let stop_computer=MenuItem::with_id(app,"stop_computer","Stop Computer Use session",true,None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -55,6 +56,7 @@ pub fn build(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             &start_tunnel,
             &stop_tunnel,
             &toggle_pause,
+            &stop_computer,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -211,6 +213,7 @@ fn handle_menu(app: &tauri::AppHandle, event: MenuEvent) {
         "start_tunnel" | "stop_tunnel" => {
             let start = event.id().as_ref() == "start_tunnel";
             let manager = app.state::<TailscaleManager>().inner().clone();
+            if !start { app.state::<AppState>().mcp_diagnostics.computer.stop(); }
             tauri::async_runtime::spawn(async move {
                 let result = if start {
                     manager.start().await
@@ -225,6 +228,10 @@ fn handle_menu(app: &tauri::AppHandle, event: MenuEvent) {
                     );
                 }
             });
+        }
+        "stop_computer" => {
+            let state=app.state::<AppState>();
+            commands::computer_stop_session(state);
         }
         "toggle_pause" => {
             let next = !app.state::<AppState>().core.pause.is_paused();

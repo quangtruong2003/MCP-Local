@@ -4,12 +4,13 @@ use base64::Engine as _;
 use rmcp::{
     model::{CallToolRequestParams, GetPromptRequestParams},
     transport::StreamableHttpClientTransport,
-    ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, ServiceExt,
 };
 use std::{io::Cursor, sync::Arc};
 
 use local_workspace_mcp_manager::{
     browser::{http::UpstreamToolResponse, lightpanda::BrowserNativeCaller},
+    mcp_diagnostics::McpDiagnostics,
     screen_capture::{
         CaptureGeometry, CaptureTarget, CaptureTargetKind, CapturedImage, ScreenCaptureProvider,
     },
@@ -63,6 +64,19 @@ fn fake_png() -> Vec<u8> {
     bytes
 }
 
+fn fake_large_png() -> Vec<u8> {
+    let image = image::RgbaImage::from_fn(1600, 900, |x, y| {
+        let pixel = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519);
+        let pixel = pixel.rotate_left(x % 31);
+        image::Rgba([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8, 255])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
 impl ScreenCaptureProvider for FakeCaptureProvider {
     fn list_targets(&self) -> Result<Vec<CaptureTarget>, lc_core::error::CoreError> {
         Ok(vec![fake_display_target(), fake_window_target()])
@@ -83,13 +97,18 @@ impl ScreenCaptureProvider for FakeCaptureProvider {
                 ))
             }
         };
+        let (png_bytes, width, height) = if target_id == "display:1" {
+            (fake_large_png(), 1600, 900)
+        } else {
+            (fake_png(), 2, 1)
+        };
         Ok(CapturedImage {
-            png_bytes: fake_png(),
+            png_bytes,
             target,
-            original_width: 2,
-            original_height: 1,
-            returned_width: 2,
-            returned_height: 1,
+            original_width: width,
+            original_height: height,
+            returned_width: width,
+            returned_height: height,
         })
     }
 }
@@ -173,15 +192,87 @@ async fn spawn_server_with_settings(
             ))
         },
         std::sync::Arc::new(
-            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+            rmcp::transport::streamable_http_server::session::never::NeverSessionManager::default(),
         ),
-        Default::default(),
+        local_workspace_mcp_manager::server::streamable_http_config(),
     );
-    let app = axum::Router::new().nest_service("/mcp", service);
+    let app = local_workspace_mcp_manager::server::mcp_router(
+        service,
+        Arc::new(local_workspace_mcp_manager::mcp_diagnostics::McpDiagnostics::new()),
+    );
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
     (port, core, dir, ws.id)
+}
+
+async fn spawn_server_with_mcp_diagnostics(
+) -> (u16, Core, tempfile::TempDir, String, Arc<McpDiagnostics>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = lc_core::db::Database::open(&dir.path().join("t.db")).unwrap();
+    std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+    std::fs::write(dir.path().join("ws/hello.txt"), "hello world\n").unwrap();
+    let ws = lc_core::workspace_repo::insert_workspace(
+        &db,
+        "W",
+        &dir.path().join("ws").to_string_lossy(),
+    )
+    .unwrap();
+    lc_core::workspace_repo::update_capabilities(&db, &ws.id, true, true).unwrap();
+    let core = Arc::new(lc_core::CoreServices {
+        db,
+        pause: Default::default(),
+        sensitive: lc_core::sensitive::SensitiveMatcher::new(),
+        unrestricted: Default::default(),
+    });
+
+    let settings = local_workspace_mcp_manager::settings::AppSettings::default();
+    local_workspace_mcp_manager::settings::save_app_settings(dir.path(), &settings).unwrap();
+    let agent_policy =
+        Arc::new(local_workspace_mcp_manager::settings::AgentPolicyState::from_settings(&settings));
+    let agent_settings = Arc::new(
+        local_workspace_mcp_manager::settings::AgentSettingsController::new(
+            dir.path().to_path_buf(),
+            agent_policy.clone(),
+        ),
+    );
+    let browser: Arc<dyn BrowserNativeCaller> = Arc::new(StubNativeBrowser);
+    let capture_provider: Arc<dyn ScreenCaptureProvider> = Arc::new(FakeCaptureProvider);
+    let diagnostics = Arc::new(McpDiagnostics::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        {
+            let core = core.clone();
+            let agent_policy = agent_policy.clone();
+            let agent_settings = agent_settings.clone();
+            let browser = browser.clone();
+            let capture_provider = capture_provider.clone();
+            let diagnostics = diagnostics.clone();
+            move || {
+                Ok(
+                    local_workspace_mcp_manager::server::WorkspaceServer::new_with_diagnostics(
+                        core.clone(),
+                        agent_policy.clone(),
+                        agent_settings.clone(),
+                        browser.clone(),
+                        capture_provider.clone(),
+                        diagnostics.clone(),
+                    ),
+                )
+            }
+        },
+        std::sync::Arc::new(
+            rmcp::transport::streamable_http_server::session::never::NeverSessionManager::default(),
+        ),
+        local_workspace_mcp_manager::server::streamable_http_config(),
+    );
+    let app = local_workspace_mcp_manager::server::mcp_router(service, diagnostics.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (port, core, dir, ws.id, diagnostics)
 }
 
 /// Extract the first JSON object/array embedded in a serialized response
@@ -1042,6 +1133,16 @@ async fn tool_discovery_exposes_agent_policy_tool() {
             "browser_lightpanda_wait_for_selector",
             "browser_lightpanda_wait_for_state",
             "capture_screen",
+            "computer_action",
+            "computer_end_session",
+            "computer_find_elements",
+            "computer_focus",
+            "computer_launch_app",
+            "computer_list_apps",
+            "computer_observe",
+            "computer_session_status",
+            "computer_wait_for_element",
+            "computer_wait_for_window",
             "create_file",
             "find_files",
             "get_agent_policy",
@@ -1053,9 +1154,112 @@ async fn tool_discovery_exposes_agent_policy_tool() {
             "run_command",
             "run_powershell",
             "search_text",
+            "test_screenshot_viewer",
             "update_agent_settings",
         ]
     );
+}
+
+#[tokio::test]
+async fn computer_tools_require_local_session_even_with_full_access() {
+    let settings=local_workspace_mcp_manager::settings::AppSettings{screen_capture_enabled:true,unrestricted_access:true,..Default::default()};
+    let (port,core,_dir,_ws)=spawn_server_with_settings(settings).await;
+    core.unrestricted.set(true);
+    let client=().serve(StreamableHttpClientTransport::from_uri(local_test_mcp_uri(port))).await.unwrap();
+    let names=client.list_all_tools().await.unwrap();
+    assert!(!names.iter().any(|t|t.name=="computer_start_session"||t.name=="computer_list_windows"));
+    let ready=client.call_tool(CallToolRequestParams::new("computer_session_status")).await.unwrap();
+    assert_eq!(ready.structured_content.as_ref().unwrap()["active"],false);
+    let end=client.call_tool(CallToolRequestParams::new("computer_end_session").with_arguments(serde_json::json!({"session_id":"fake"}).as_object().unwrap().clone())).await.unwrap();
+    assert!(end.is_error.unwrap_or(false));
+    for (tool,args) in [
+        ("computer_observe",serde_json::json!({})),
+        ("computer_list_apps",serde_json::json!({})),
+        ("computer_launch_app",serde_json::json!({"app_name":"Best Notepad"})),
+        ("computer_focus",serde_json::json!({})),
+        ("computer_focus",serde_json::json!({"target_id":"window:1:0:0:100:100"})),
+        ("computer_action",serde_json::json!({"session_id":"fake","observation_id":"fake","action":{"kind":"click","x":0,"y":0}})),
+        ("computer_find_elements",serde_json::json!({"session_id":"fake","observation_id":"fake","role":"button"})),
+        ("computer_wait_for_element",serde_json::json!({"session_id":"fake","role":"button"})),
+        ("computer_wait_for_window",serde_json::json!({"session_id":"fake","timeout_ms":500})),
+        ("computer_action",serde_json::json!({"session_id":"fake","observation_id":"fake","action":{"kind":"invoke_element","element_id":0}})),
+        ("computer_action",serde_json::json!({"session_id":"fake","observation_id":"fake","action":{"kind":"set_value","element_id":0,"value":"test"}}))
+    ]{
+        let request=CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+        let result=client.call_tool(request.clone()).await.unwrap();
+        assert!(result.is_error.unwrap_or(false));
+        assert!(serde_json::to_string(&result).unwrap().contains("COMPUTER_USE_DENIED"));
+        core.pause.set(true);
+        let result=client.call_tool(request).await.unwrap();
+        assert!(result.is_error.unwrap_or(false));
+        assert!(serde_json::to_string(&result).unwrap().contains("ACCESS_PAUSED"));
+        core.pause.set(false);
+    }
+}
+
+#[tokio::test]
+async fn repeated_tool_discovery_and_calls_keep_schema_fingerprint_stable() {
+    let (port, _core, _dir, _ws_id, diagnostics) = spawn_server_with_mcp_diagnostics().await;
+    let client = ()
+        .serve(StreamableHttpClientTransport::from_uri(local_test_mcp_uri(
+            port,
+        )))
+        .await
+        .unwrap();
+
+    let first_tools = client.list_all_tools().await.unwrap();
+    let expected_count = first_tools.len();
+    assert!(expected_count > 0);
+
+    for _ in 0..50 {
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), expected_count);
+
+        let result = client
+            .call_tool(CallToolRequestParams::new("list_workspaces"))
+            .await
+            .unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+    }
+
+    let snapshot = diagnostics.snapshot();
+    assert_eq!(snapshot.baseline_tool_count, expected_count);
+    assert_eq!(snapshot.schema_change_count, 0, "{snapshot:?}");
+    assert!(!snapshot.baseline_schema_sha256.is_empty());
+
+    // In the stateless production transport every request creates a fresh
+    // handler, so 50 discovery turns plus calls exceed the 200-event ring
+    // buffer. The ring is a bounded recent-events window, NOT a full history:
+    // stability across all 51 discoveries is proven by `schema_change_count`
+    // staying 0 (any fingerprint change anywhere would have bumped it) and
+    // `handler_instance_count` proving each stateless request was served.
+    assert!(
+        snapshot.handler_instance_count > 51,
+        "each stateless request must create a handler: {snapshot:?}"
+    );
+
+    // Every tools_list event still retained in the ring window must show the
+    // same fingerprint as the baseline.
+    let list_events: Vec<_> = snapshot
+        .recent_events
+        .iter()
+        .filter(|event| event.kind == "tools_list")
+        .collect();
+    assert!(!list_events.is_empty(), "{snapshot:?}");
+    assert!(list_events.iter().all(|event| {
+        event.tool_count == Some(expected_count)
+            && event.schema_sha256.as_deref() == Some(snapshot.baseline_schema_sha256.as_str())
+    }));
+
+    let call_events: Vec<_> = snapshot
+        .recent_events
+        .iter()
+        .filter(|event| event.kind == "tool_call")
+        .collect();
+    assert!(!call_events.is_empty(), "{snapshot:?}");
+    assert!(call_events
+        .iter()
+        .all(|event| event.tool_name.as_deref() == Some("list_workspaces")));
 }
 
 #[tokio::test]
@@ -1443,6 +1647,40 @@ async fn capture_screen_returns_png_image_metadata_and_safe_audit() {
         .await
         .unwrap();
 
+    let probe_tool = client.list_all_tools().await.unwrap().into_iter()
+        .find(|tool| tool.name == "test_screenshot_viewer").unwrap();
+    let probe_wire = serde_json::to_value(&probe_tool).unwrap();
+    let probe_uri = "ui://local-workspace/ui-probe-v1.html";
+    assert_eq!(probe_wire["_meta"]["ui"]["resourceUri"], probe_uri);
+    let probe = client.read_resource(rmcp::model::ReadResourceRequestParams::new(probe_uri)).await.unwrap();
+    let wire = serde_json::to_value(&probe).unwrap();
+    assert_eq!(wire["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+    let html=wire["contents"][0]["text"].as_str().unwrap();
+    assert!(html.contains("UI probe loaded"));
+    assert!(html.contains("ui/initialize") && !html.contains("<img") && !html.contains("<script src"));
+    let result = client.call_tool(CallToolRequestParams::new("test_screenshot_viewer")).await.unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let capture_tool = client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.name == "capture_screen")
+        .unwrap();
+    assert!(capture_tool.output_schema.is_none());
+    let descriptor = serde_json::to_value(&capture_tool).unwrap();
+    let uri = "ui://local-workspace/screenshot-v2.html";
+    assert_eq!(descriptor["_meta"]["ui"]["resourceUri"], uri);
+    assert_eq!(descriptor["_meta"]["openai/outputTemplate"], uri);
+    for resource_uri in [uri, "ui://local-workspace/screenshot-v1.html"] {
+        let resource = client.read_resource(rmcp::model::ReadResourceRequestParams::new(resource_uri)).await.unwrap();
+        let wire = serde_json::to_value(&resource).unwrap();
+        assert_eq!(wire["contents"][0]["uri"], resource_uri);
+        assert_eq!(wire["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+        assert_eq!(wire["contents"][0]["_meta"]["ui"]["csp"]["connectDomains"], serde_json::json!([]));
+        assert!(wire["contents"][0]["text"].as_str().unwrap().contains("toolResponseMetadata"));
+    }
+
     let res = client
         .call_tool(
             CallToolRequestParams::new("capture_screen").with_arguments(
@@ -1454,19 +1692,36 @@ async fn capture_screen_returns_png_image_metadata_and_safe_audit() {
         )
         .await
         .unwrap();
-    let serialized = serde_json::to_string(&res).unwrap();
+    let wire = serde_json::to_value(&res).unwrap();
+    let serialized = wire.to_string();
     assert!(!res.is_error.unwrap_or(false), "{serialized}");
     let png = fake_png();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
     let sha256 = lc_core::ops::sha256_hex(&png);
-    assert!(serialized.contains("image/png"), "{serialized}");
-    assert!(
-        serialized.contains(&encoded),
-        "image bytes missing: {serialized}"
-    );
-    assert!(serialized.contains(&sha256), "sha missing: {serialized}");
-    assert!(serialized.contains("\"original_width\":2"), "{serialized}");
-    assert!(serialized.contains("\"returned_height\":1"), "{serialized}");
+    assert_eq!(wire["content"][0]["type"], "image");
+    assert_eq!(wire["content"][0]["mimeType"], "image/png");
+    let encoded = wire["content"][0]["data"].as_str().unwrap();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("valid base64 screenshot");
+    assert_eq!(decoded, png);
+    let image = image::load_from_memory_with_format(&decoded, image::ImageFormat::Png)
+        .expect("valid PNG screenshot");
+    assert_eq!((image.width(), image.height()), (2, 1));
+    assert_eq!(wire["content"][1]["type"], "text");
+    let text_metadata: serde_json::Value =
+        serde_json::from_str(wire["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(wire.get("structuredContent").is_none());
+    let metadata = &text_metadata;
+    assert_eq!(metadata["target_id"], "window:7");
+    assert_eq!(metadata["target_kind"], "window");
+    assert_eq!(metadata["name"], "Editor");
+    assert_eq!(metadata["application"], "TestApp");
+    assert_eq!(metadata["original_width"], 2);
+    assert_eq!(metadata["original_height"], 1);
+    assert_eq!(metadata["returned_width"], image.width());
+    assert_eq!(metadata["returned_height"], image.height());
+    assert_eq!(metadata["encoded_bytes"], png.len());
+    assert_eq!(metadata["sha256"], sha256);
 
     let row = latest_audit_row(&core, "capture_screen");
     assert_eq!(row.decision, "allow");
@@ -1483,6 +1738,80 @@ async fn capture_screen_returns_png_image_metadata_and_safe_audit() {
     let detail_text = detail.to_string();
     assert!(!detail_text.contains(&encoded), "audit leaked image bytes");
     assert!(!detail_text.contains("Editor") && !detail_text.contains("TestApp"));
+}
+
+#[tokio::test]
+async fn capture_screen_returns_large_png_through_http_transport() {
+    let settings = local_workspace_mcp_manager::settings::AppSettings {
+        screen_capture_enabled: true,
+        ..Default::default()
+    };
+    let (port, _core, _dir, _ws_id) = spawn_server_with_settings(settings).await;
+    let client = ()
+        .serve(StreamableHttpClientTransport::from_uri(local_test_mcp_uri(port)))
+        .await
+        .unwrap();
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("capture_screen").with_arguments(
+                serde_json::json!({ "target_id": "display:1" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let wire = serde_json::to_value(&result).unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    assert_eq!(wire["content"][0]["type"], "image");
+    assert_eq!(wire["content"][0]["mimeType"], "image/png");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(wire["content"][0]["data"].as_str().unwrap())
+        .unwrap();
+    assert!(decoded.len() > 1_000_000, "large PNG fixture too small");
+    let image = image::load_from_memory_with_format(&decoded, image::ImageFormat::Png).unwrap();
+    assert_eq!((image.width(), image.height()), (1600, 900));
+    let metadata: serde_json::Value =
+        serde_json::from_str(wire["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["encoded_bytes"], decoded.len());
+    assert_eq!(
+        metadata["sha256"],
+        lc_core::ops::sha256_hex(&decoded)
+    );
+}
+
+#[tokio::test]
+async fn capture_screen_rejects_invalid_and_disallowed_targets() {
+    let settings = local_workspace_mcp_manager::settings::AppSettings {
+        screen_capture_enabled: true,
+        capture_scope: local_workspace_mcp_manager::settings::CaptureScope::WindowsOnly,
+        ..Default::default()
+    };
+    let (port, core, _dir, _ws_id) = spawn_server_with_settings(settings).await;
+    let client = ()
+        .serve(StreamableHttpClientTransport::from_uri(local_test_mcp_uri(port)))
+        .await
+        .unwrap();
+    for target in ["window:invalid", "display:1"] {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("capture_screen").with_arguments(
+                    serde_json::json!({ "target_id": target })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error.unwrap_or(false));
+        let wire = serde_json::to_value(&result).unwrap();
+        assert!(wire.to_string().contains("CAPTURE_TARGET_NOT_FOUND"));
+        assert!(wire["content"].as_array().unwrap().iter().all(|block| block["type"] != "image"));
+        let row = latest_audit_row(&core, "capture_screen");
+        assert_eq!(row.error_code.as_deref(), Some("CAPTURE_TARGET_NOT_FOUND"));
+    }
 }
 
 #[tokio::test]
@@ -1708,4 +2037,562 @@ async fn cross_workspace_confinement_over_mcp() {
     let text = serde_json::to_string(&res).unwrap();
     assert!(res.is_error.unwrap_or(false));
     assert!(text.contains("PATH_OUTSIDE_WORKSPACE"), "{text}");
+}
+
+// ---- cross-turn stateless regression (Local_Workspaces disappearing) ----
+
+/// One complete stateless chat turn over a brand-new HTTP client. The caller
+/// owns the client so destroying it between calls also destroys connection
+/// pooling, matching the ChatGPT user-message boundary rather than reusing a
+/// persistent MCP transport.
+async fn stateless_chat_turn(
+    http: &reqwest::Client,
+    port: u16,
+    protocol_version: &str,
+    id_base: u64,
+) -> serde_json::Value {
+    let uri = local_test_mcp_uri(port);
+    let initialize = http
+        .post(&uri)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id_base,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "turn-boundary-test", "version": "0" }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(initialize.status(), 200, "initialize failed");
+    assert!(
+        initialize.headers().get("mcp-session-id").is_none(),
+        "stateless production transport must not mint an MCP session id"
+    );
+
+    let initialized = http
+        .post(&uri)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-protocol-version", protocol_version)
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(initialized.status(), 202, "initialized notification failed");
+
+    let tools = http
+        .post(&uri)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-protocol-version", protocol_version)
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id_base + 1,
+                "method": "tools/list"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tools.status(), 200, "tools/list failed");
+    assert!(tools.headers().get("mcp-session-id").is_none());
+    let tools_body = tools.text().await.unwrap();
+    let tools_json = extract_json(&tools_body);
+    let tool_list = tools_json["result"]["tools"].clone();
+    assert!(tool_list.as_array().is_some_and(|tools| !tools.is_empty()));
+
+    let call = http
+        .post(&uri)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-protocol-version", protocol_version)
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id_base + 2,
+                "method": "tools/call",
+                "params": { "name": "list_workspaces", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call.status(), 200, "list_workspaces tool call failed");
+    let call_body = call.text().await.unwrap();
+    let call_json = extract_json(&call_body);
+    assert!(
+        call_json["result"]["isError"].as_bool() != Some(true),
+        "list_workspaces returned a tool error: {call_body}"
+    );
+    tool_list
+}
+
+/// Regression for the exact user-message boundary. Turn 1 destroys its HTTP
+/// client, the clock then advances beyond rmcp 3.1.4's former 300-second
+/// legacy-session TTL, and turn 2 creates a fresh client. A stateless Local
+/// Workspaces endpoint must remain discoverable and callable throughout.
+#[tokio::test(start_paused = true)]
+async fn production_transport_survives_idle_chat_turn_reconnect() {
+    let (port, _core, _dir, _ws_id) = spawn_server().await;
+
+    let turn1 = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let tools1 = stateless_chat_turn(&turn1, port, "2025-06-18", 10).await;
+    drop(turn1);
+
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    tokio::task::yield_now().await;
+
+    let turn2 = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let tools2 = stateless_chat_turn(&turn2, port, "2025-06-18", 20).await;
+    assert_eq!(tools2, tools1, "tool registry changed across chat turns");
+}
+
+/// Soak the actual failure boundary rather than repeatedly calling one client:
+/// every turn gets a fresh reqwest client/connection, initializes, lists tools,
+/// calls `list_workspaces`, then is destroyed. The public tool registry must
+/// stay byte-for-byte stable for all 50 turns.
+#[tokio::test]
+async fn production_fifty_fresh_chat_turns_keep_schema_stable() {
+    let (port, _core, _dir, _ws_id) = spawn_server().await;
+    let mut baseline: Option<serde_json::Value> = None;
+    for turn in 0..50u64 {
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let tools = stateless_chat_turn(&http, port, "2025-06-18", 100 + turn * 10).await;
+        if let Some(expected) = baseline.as_ref() {
+            assert_eq!(
+                &tools,
+                expected,
+                "tool registry changed on turn {}",
+                turn + 1
+            );
+        } else {
+            baseline = Some(tools);
+        }
+        drop(http);
+    }
+}
+
+/// One complete 2026-07-28 chat turn using rmcp's real modern lifecycle.
+/// `server/discover` establishes protocol metadata; ordinary requests are then
+/// self-contained and never use the legacy initialize/initialized handshake or
+/// an MCP session id.
+async fn modern_stateless_chat_turn(port: u16) -> serde_json::Value {
+    let transport = StreamableHttpClientTransport::from_uri(local_test_mcp_uri(port));
+    let client = rmcp::model::ClientInfo::default()
+        .serve_with_lifecycle(
+            transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .expect("modern discover lifecycle should start");
+
+    let tools = client
+        .list_tools(None)
+        .await
+        .expect("modern tools/list should succeed");
+    assert!(
+        !tools.tools.is_empty(),
+        "modern tool registry must not be empty"
+    );
+    let tool_list = serde_json::to_value(&tools.tools).unwrap();
+
+    let call = client
+        .call_tool(CallToolRequestParams::new("list_workspaces"))
+        .await
+        .expect("modern list_workspaces call should succeed");
+    assert!(
+        call.is_error != Some(true),
+        "modern list_workspaces returned a tool error: {call:?}"
+    );
+
+    client
+        .cancel()
+        .await
+        .expect("modern client should shut down");
+    tool_list
+}
+
+#[tokio::test]
+async fn usage_measures_real_stateless_mcp_traffic() {
+    let (port, _core, dir, _ws_id, diagnostics) = spawn_server_with_mcp_diagnostics().await;
+    diagnostics.usage.start(dir.path().join("usage-test.sqlite3")).unwrap();
+    let _ = modern_stateless_chat_turn(port).await;
+    let snapshot = diagnostics.usage.snapshot(24).await.unwrap();
+    assert!(snapshot.totals.http_requests >= 1);
+    assert_eq!(snapshot.totals.tool_calls, 1);
+    assert_eq!(snapshot.totals.succeeded, 1);
+    assert!(snapshot.totals.tokens_in > 0 && snapshot.totals.tokens_out > 0);
+    assert_eq!(snapshot.tools[0].label, "list_workspaces");
+    assert_eq!(snapshot.active_count, 0);
+    assert_eq!(snapshot.dropped, 0);
+}
+
+/// rmcp 3.1.4 supports the modern stateless protocol through
+/// `server/discover`. Keep one explicit regression so fixing legacy
+/// 2025-06-18 compatibility cannot accidentally break the newest protocol
+/// generation the server advertises. Each turn creates and destroys a complete
+/// rmcp HTTP transport to exercise a real user-message reconnect boundary.
+#[tokio::test]
+async fn production_modern_protocol_reconnect_is_stateless() {
+    let (port, _core, _dir, _ws_id) = spawn_server().await;
+    let tools1 = modern_stateless_chat_turn(port).await;
+    let tools2 = modern_stateless_chat_turn(port).await;
+    assert_eq!(
+        tools2, tools1,
+        "modern tool registry changed across chat turns"
+    );
+}
+
+// ---- session idle-timeout regression (legacy fallback behavior) ----
+//
+// The historical server vulnerability (distinct from the ChatGPT host-registry
+// namespace drop, which happens before any request reaches the server): rmcp's
+// LocalSessionManager defaults to a 5-minute idle keep-alive. A legacy-mode
+// client that holds one session per conversation and idles longer than that
+// loses it; every later request with the old `Mcp-Session-Id` then gets the
+// spec-mandated HTTP 404. These tests drive the real HTTP + session-worker
+// stack under an explicitly LEGACY server config: the first reproduces the
+// 404 with the buggy default, the second proves `keep_alive = None` (the
+// 0.2.0-era fix) keeps the session callable. Production is stateless
+// (`legacy_session_mode=false` + `NeverSessionManager`), so this 404 class
+// cannot occur on the shipped endpoint at all; these tests remain as
+// independent-vulnerability evidence.
+
+/// Spawns a server identical to `spawn_server` but with an injectable
+/// session manager, returning the port. `legacy_session_mode` stays ON
+/// (rmcp's default config) so these tests exercise the legacy initialize
+/// lifecycle against a real session store — this is NOT the production
+/// configuration; production is fully stateless (`legacy_session_mode=false`,
+/// `NeverSessionManager`). These tests exist as regression evidence for the
+/// independent rmcp server vulnerability (idle-session eviction → 404) and
+/// as historical exclusion evidence for the stale-initialize hypothesis.
+async fn spawn_server_with_session_manager(
+    session_manager: std::sync::Arc<
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+    >,
+) -> (u16, Core, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = lc_core::db::Database::open(&dir.path().join("t.db")).unwrap();
+    let core = Arc::new(lc_core::CoreServices {
+        db,
+        pause: Default::default(),
+        sensitive: lc_core::sensitive::SensitiveMatcher::new(),
+        unrestricted: Default::default(),
+    });
+
+    let settings = local_workspace_mcp_manager::settings::AppSettings::default();
+    local_workspace_mcp_manager::settings::save_app_settings(dir.path(), &settings).unwrap();
+    let agent_policy =
+        Arc::new(local_workspace_mcp_manager::settings::AgentPolicyState::from_settings(&settings));
+    let agent_settings = Arc::new(
+        local_workspace_mcp_manager::settings::AgentSettingsController::new(
+            dir.path().to_path_buf(),
+            agent_policy.clone(),
+        ),
+    );
+    let browser: Arc<dyn BrowserNativeCaller> = Arc::new(StubNativeBrowser);
+    let capture_provider: Arc<dyn ScreenCaptureProvider> = Arc::new(FakeCaptureProvider);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        {
+            let core = core.clone();
+            let agent_policy = agent_policy.clone();
+            let agent_settings = agent_settings.clone();
+            let browser = browser.clone();
+            let capture_provider = capture_provider.clone();
+            move || {
+                Ok(local_workspace_mcp_manager::server::WorkspaceServer::new(
+                    core.clone(),
+                    agent_policy.clone(),
+                    agent_settings.clone(),
+                    browser.clone(),
+                    capture_provider.clone(),
+                ))
+            }
+        },
+        session_manager,
+        Default::default(),
+    );
+    // No production `mcp_router` here: it is typed to the stateless
+    // NeverSessionManager stack. The legacy harness serves the rmcp service
+    // directly so these tests exercise rmcp's own legacy session lifecycle.
+    let app: axum::Router = axum::Router::new().nest_service("/mcp", service);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (port, core, dir)
+}
+
+/// Performs the legacy-lifecycle initialize handshake over raw HTTP and
+/// returns the negotiated `Mcp-Session-Id`. Uses the exact request shape the
+/// rmcp client transport sends, so the server routes it through the
+/// session-mode POST path.
+async fn legacy_initialize(
+    http: &reqwest::Client,
+    port: u16,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response = http
+        .post(local_test_mcp_uri(port))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "idle-test", "version": "0" }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("initialize must return a session id")
+        .to_string();
+    // completed handshake notification
+    let response = http
+        .post(local_test_mcp_uri(port))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-session-id", &session_id)
+        .header("mcp-protocol-version", "2025-06-18")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            })
+            .to_string(),
+        )
+        .send()
+        .await?;
+    assert_eq!(response.status(), 202);
+    Ok(session_id)
+}
+
+/// One tools/list call on an established session; reports the HTTP status so
+/// callers can assert 404 (session evicted) vs 200 (session alive).
+async fn legacy_tools_list_status(http: &reqwest::Client, port: u16, session_id: &str) -> u16 {
+    let response = http
+        .post(local_test_mcp_uri(port))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-session-id", session_id)
+        .header("mcp-protocol-version", "2025-06-18")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("tools/list request must be sendable");
+    response.status().as_u16()
+}
+
+/// The bug, reproduced: with rmcp's default session config, a session idling
+/// past the keep-alive window is evicted and later requests receive the
+/// spec-mandated HTTP 404 — the transport-level event behind "Local_
+/// Workspaces disappeared" in ChatGPT. Runs under a paused tokio clock with a
+/// 200ms keep-alive, so the eviction fires deterministically without real
+/// sleeping.
+#[tokio::test(start_paused = true)]
+async fn default_session_config_evicts_idle_session_with_404() {
+    let http = reqwest::Client::new();
+    let manager =
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default();
+    assert_eq!(
+        manager.session_config.keep_alive,
+        Some(std::time::Duration::from_secs(300)),
+        "if this rmcp default ever changes, revisit server::session_manager()"
+    );
+    let (port, _core, _dir) = spawn_server_with_session_manager(std::sync::Arc::new(manager)).await;
+
+    let session_id = legacy_initialize(&http, port).await.unwrap();
+    assert_eq!(
+        legacy_tools_list_status(&http, port, &session_id).await,
+        200
+    );
+
+    // Idle past the configured keep-alive: advance the paused clock beyond
+    // the 300s default. The session worker exits and unregisters the session.
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    // Give the eviction cleanup task (which closes the session after the
+    // worker exits) a chance to run under the paused clock.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+    let status = legacy_tools_list_status(&http, port, &session_id).await;
+    assert_eq!(
+        status, 404,
+        "default config must still reproduce the idle-eviction bug"
+    );
+}
+
+/// Historical exclusion evidence (kept from the 0.2.0-era fix): a legacy-mode
+/// server with `keep_alive = None` keeps an idle session callable far beyond
+/// rmcp's 300s default eviction. Production no longer uses legacy sessions at
+/// all (`legacy_session_mode=false` + `NeverSessionManager` — see
+/// `production_transport_survives_idle_chat_turn_reconnect` for the stateless
+/// equivalent), but this test documents that the rmcp idle-eviction 404 was a
+/// real, independently reproducible server vulnerability, distinct from the
+/// ChatGPT host-registry namespace drop.
+#[tokio::test(start_paused = true)]
+async fn keep_alive_none_legacy_manager_keeps_idle_session_alive() {
+    let http = reqwest::Client::new();
+    let mut manager =
+        rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default();
+    manager.session_config.keep_alive = None;
+    let (port, _core, _dir) = spawn_server_with_session_manager(Arc::new(manager)).await;
+
+    let session_id = legacy_initialize(&http, port).await.unwrap();
+    assert_eq!(
+        legacy_tools_list_status(&http, port, &session_id).await,
+        200
+    );
+
+    // Idle for over a day of conversation pauses — far past the old
+    // 5-minute default. The session must remain callable.
+    tokio::time::advance(std::time::Duration::from_secs(90_000)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+    let status = legacy_tools_list_status(&http, port, &session_id).await;
+    assert_eq!(
+        status, 200,
+        "idle session was evicted despite keep_alive = None"
+    );
+}
+
+// ---- ChatGPT session-reset regression (msg2 namespace drop) ----
+//
+// ChatGPT's connector client does not persist MCP sessions; it re-initializes
+// on every turn. Under rmcp's LEGACY session mode any request whose
+// `Mcp-Session-Id` names an unknown session gets HTTP 404 — including
+// `initialize` itself — which was the historical server-side trigger behind
+// the msg2 namespace drop (fixed in 0.2.1 by stripping the header from
+// initialize POSTs). The production architecture has since moved to fully
+// stateless transport (`legacy_session_mode=false` + `NeverSessionManager`),
+// which makes the entire session id lifecycle — minting, staleness, and the
+// strip middleware that patched it — structurally impossible. This test
+// proves the stateless endpoint ignores a stale session header outright: the
+// request succeeds and the server never mints a session id for ChatGPT to
+// cache and later carry back as stale.
+#[tokio::test]
+async fn stale_session_header_is_ignored_by_stateless_transport() {
+    let http = reqwest::Client::new();
+    let (port, _core, _dir, _ws_id) = spawn_server().await;
+
+    // ChatGPT-style reset: initialize carrying an arbitrary dead session id.
+    // (Sourced from a legacy-session server so the id is genuinely well-formed.)
+    let dead_id = {
+        let (legacy_port, _core, _dir) = spawn_server_with_session_manager(Arc::new(
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+        ))
+        .await;
+        let dead = legacy_initialize(&http, legacy_port).await.unwrap();
+        let response = http
+            .delete(local_test_mcp_uri(legacy_port))
+            .header("mcp-session-id", &dead)
+            .header("mcp-protocol-version", "2025-06-18")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            202,
+            "DELETE must terminate the legacy session"
+        );
+        dead
+    };
+
+    let response = http
+        .post(local_test_mcp_uri(port))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-session-id", &dead_id) // stale/dead id, must be ignored
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "reset-test", "version": "0" }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "stateless transport must never 404 an initialize over a session header"
+    );
+    assert!(
+        response.headers().get("mcp-session-id").is_none(),
+        "stateless transport must not mint a session id"
+    );
+
+    // Ordinary requests still work on the same turn, still sessionless.
+    let tools = http
+        .post(local_test_mcp_uri(port))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-protocol-version", "2025-06-18")
+        .body(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tools.status(), 200);
+    assert!(tools.headers().get("mcp-session-id").is_none());
 }

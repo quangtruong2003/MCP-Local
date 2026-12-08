@@ -3,11 +3,15 @@ export async function subscribeToStatus<T>({
   listenStatus,
   onStatus,
   onEvent = () => {},
+  onSnapshot = onStatus,
+  onReadError,
 }: {
   readStatus: () => Promise<T>;
   listenStatus: (onStatus: (status: T) => void) => Promise<() => void>;
   onStatus: (status: T) => void;
   onEvent?: () => void;
+  onSnapshot?: (status:T) => void;
+  onReadError?: (error:unknown) => void;
 }): Promise<() => void> {
   let eventReceived = false;
   const unlisten = await listenStatus((status) => {
@@ -19,6 +23,8 @@ export async function subscribeToStatus<T>({
   try {
     status = await readStatus();
   } catch (err) {
+    // A recoverable snapshot failure need not break the live stream.
+    if (onReadError) { onReadError(err); return unlisten; }
     // The listener is already registered; drop it before surfacing the
     // failure so the caller is not left with a dangling subscription.
     unlisten();
@@ -28,7 +34,7 @@ export async function subscribeToStatus<T>({
   // anything after it) is newer than this snapshot. Applying the snapshot
   // here could overwrite it, so rely on the event stream instead.
   if (!eventReceived) {
-    onStatus(status);
+    onSnapshot(status);
   }
   return unlisten;
 }

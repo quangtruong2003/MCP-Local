@@ -19,12 +19,13 @@ use crate::{
         LightpandaStructuredDataArgs, LightpandaTreeArgs, LightpandaWaitForScriptArgs,
         LightpandaWaitForSelectorArgs, LightpandaWaitForStateArgs,
     },
+    mcp_diagnostics::McpDiagnostics,
     screen_capture::{
         filter_targets_for_scope, CaptureTarget, CapturedImage, ScreenCaptureProvider,
         SystemScreenCaptureProvider,
     },
 };
-use axum::Router;
+use axum::{extract::State, middleware, response::Response, Router};
 use base64::Engine as _;
 use lc_core::error::ErrorCode;
 use lc_core::pipeline::{Audited, RequiredCapability};
@@ -33,14 +34,18 @@ use rmcp::{
     handler::server::{
         common::schema_for_output, router::prompt::PromptRouter, wrapper::Parameters,
     },
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo},
+    model::{
+        CallToolResult, ContentBlock, ListResourcesResult, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerInfo,
+    },
     prompt_handler, tool, tool_handler, tool_router,
     transport::streamable_http_server::{
-        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     },
     ServerHandler,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Builds a success result carrying both the pretty-printed text (for
 /// clients that ignore schemas) and the typed `structuredContent` payload
@@ -76,6 +81,8 @@ pub struct WorkspaceServer {
     agent_settings: Arc<crate::settings::AgentSettingsController>,
     browser: Arc<dyn crate::browser::lightpanda::BrowserNativeCaller>,
     capture_provider: Arc<dyn ScreenCaptureProvider>,
+    mcp_diagnostics: Arc<McpDiagnostics>,
+    handler_instance_id: u64,
     pub(crate) prompt_router: PromptRouter<Self>,
 }
 
@@ -268,6 +275,7 @@ pub struct ExecutionOutput {
 fn execution_error(e: crate::execution::policy::PolicyError) -> CoreError {
     match e.code {
         "COMMAND_NOT_ALLOWED" => CoreError::new(ErrorCode::CommandNotAllowed, e.message),
+        "COMMAND_CANCELLED" => CoreError::new(ErrorCode::CommandCancelled, e.message),
         "INVALID_ARGUMENT" => CoreError::new(ErrorCode::InvalidArgument, e.message),
         "PATH_OUTSIDE_WORKSPACE" => CoreError::new(ErrorCode::PathOutsideWorkspace, e.message),
         _ => CoreError::new(ErrorCode::ExecutionFailed, e.message),
@@ -310,14 +318,67 @@ impl WorkspaceServer {
         browser: Arc<dyn crate::browser::lightpanda::BrowserNativeCaller>,
         capture_provider: Arc<dyn ScreenCaptureProvider>,
     ) -> Self {
+        Self::new_with_diagnostics(
+            core,
+            agent_policy,
+            agent_settings,
+            browser,
+            capture_provider,
+            Arc::new(McpDiagnostics::new()),
+        )
+    }
+
+    pub fn new_with_diagnostics(
+        core: Arc<CoreServices>,
+        agent_policy: Arc<crate::settings::AgentPolicyState>,
+        agent_settings: Arc<crate::settings::AgentSettingsController>,
+        browser: Arc<dyn crate::browser::lightpanda::BrowserNativeCaller>,
+        capture_provider: Arc<dyn ScreenCaptureProvider>,
+        mcp_diagnostics: Arc<McpDiagnostics>,
+    ) -> Self {
+        let tools = Self::public_tools();
+        static FINGERPRINT: OnceLock<(usize,String)> = OnceLock::new();
+        let fingerprint = FINGERPRINT.get_or_init(|| crate::mcp_diagnostics::schema_fingerprint(tools));
+        let handler_instance_id = mcp_diagnostics.register_handler_with_fingerprint(tools, fingerprint);
         Self {
             core,
             agent_policy,
             agent_settings,
             browser,
             capture_provider,
+            mcp_diagnostics,
+            handler_instance_id,
             prompt_router: crate::agent_skills::workspace_prompt_router(),
         }
+    }
+
+    /// The schema fingerprint and the discovery response must describe exactly
+    /// the same public tool list, including UI metadata and stable ordering.
+    fn cached_tool_router() -> &'static rmcp::handler::server::router::tool::ToolRouter<Self> {
+        static ROUTER: OnceLock<rmcp::handler::server::router::tool::ToolRouter<WorkspaceServer>> = OnceLock::new();
+        ROUTER.get_or_init(Self::tool_router)
+    }
+
+    fn public_tools() -> &'static [rmcp::model::Tool] {
+        static TOOLS: OnceLock<Vec<rmcp::model::Tool>> = OnceLock::new();
+        TOOLS.get_or_init(|| {
+        let mut tools = Self::cached_tool_router().list_all();
+        for tool in tools.iter_mut().filter(|tool| matches!(tool.name.as_ref(), "capture_screen" | "test_screenshot_viewer")) {
+            let uri = if tool.name == "capture_screen" { SCREENSHOT_UI_URI } else { UI_PROBE_URI };
+            let mut meta = tool.meta.take().unwrap_or_default();
+            meta.0.insert(
+                "ui".into(),
+                serde_json::json!({ "resourceUri": uri }),
+            );
+            meta.0.insert(
+                "openai/outputTemplate".into(),
+                uri.into(),
+            );
+            tool.meta = Some(meta);
+        }
+        tools.sort_by(|a,b|a.name.cmp(&b.name));
+        tools
+        })
     }
 
     /// Common path for every `browser_lightpanda_*` handler: pause gate, split
@@ -877,54 +938,25 @@ impl WorkspaceServer {
                     "access is paused by the user",
                 ))
             } else {
-                self.agent_settings.update(a)
+                self.agent_settings.update_audited(a, |change| {
+                    lc_core::audit::record_simple(&self.core.db,"mcp",Some("update_agent_settings"),None,"update_agent_settings","allow",None,None,Some(serde_json::json!({
+                        "changed_fields":change.changed_fields,
+                        "mode":change.current.agent_mode,
+                        "screen_capture_enabled":change.current.screen_capture_enabled,
+                        "capture_scope":change.current.capture_scope,
+                        "visual_verification":change.current.visual_verification,
+                    })))
+                })
             };
 
-        let decision = match &changed {
-            Ok(_) => "allow",
-            Err(e)
-                if matches!(
-                    e.code,
-                    ErrorCode::AccessPaused | ErrorCode::SettingsElevationRequiresUser
-                ) =>
-            {
-                "deny"
+        if let Err(e)=&changed {
+            let decision=if matches!(e.code,ErrorCode::AccessPaused|ErrorCode::SettingsElevationRequiresUser) {"deny"} else {"error"};
+            if let Err(audit_error)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("update_agent_settings"),None,"update_agent_settings",decision,Some(e.code.as_str()),None,Some(serde_json::json!({"requested_fields":requested_fields}))) {
+                return err_result(&audit_error);
             }
-            Err(_) => "error",
-        };
-
-        let detail = match &changed {
-            Ok(change) => Some(serde_json::json!({
-                "changed_fields": change.changed_fields,
-                "mode": change.current.agent_mode,
-                "screen_capture_enabled": change.current.screen_capture_enabled,
-                "capture_scope": change.current.capture_scope,
-                "visual_verification": change.current.visual_verification,
-            })),
-            Err(_) => Some(serde_json::json!({
-                "requested_fields": requested_fields,
-            })),
-        };
-
-        if let Err(audit_error) = lc_core::audit::record_simple(
-            &self.core.db,
-            "mcp",
-            Some("update_agent_settings"),
-            None,
-            "update_agent_settings",
-            decision,
-            changed.as_ref().err().map(|e| e.code.as_str()),
-            None,
-            detail,
-        ) {
-            if let Ok(change) = &changed {
-                if !change.changed_fields.is_empty() {
-                    let _ = self.agent_settings.restore(&change.previous);
-                }
-            }
-            return err_result(&audit_error);
         }
 
+        if !self.agent_policy.snapshot().screen_capture_enabled || changed.as_ref().is_ok_and(|c| c.changed_fields.iter().any(|f| *f == "capture_scope")) { self.mcp_diagnostics.computer.stop(); }
         match changed {
             Ok(change) => ok_structured(&UpdateAgentSettingsOutput {
                 mode: change.current.agent_mode,
@@ -938,6 +970,165 @@ impl WorkspaceServer {
                     .collect(),
             }),
             Err(e) => err_result(&e),
+        }
+    }
+
+    #[tool(
+        description = "List locally installed Start menu application shortcut names. Requires locally enabled Computer Use. Use an exact unique name with computer_launch_app; no paths are returned.",
+        annotations(read_only_hint = true)
+    )]
+    async fn computer_list_apps(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        let (d,c,p)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone());
+        let result=tokio::task::spawn_blocking(move||d.computer.list_apps(&c,&p)).await.unwrap_or_else(|_|Err(crate::computer_use::fail("Application discovery worker failed")));
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_list_apps"),None,"computer_list_apps",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(apps)=>ok_structured(&serde_json::json!({"apps":apps})),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Launch a locally installed Start menu application using its exact unique name from computer_list_apps. Requires locally enabled Computer Use; no paths, commands, arguments or elevation verbs. Returns launch submission, not proof of a visible window. Rediscover targets, focus and observe afterward."
+    )]
+    async fn computer_launch_app(&self, Parameters(args): Parameters<crate::computer_use::LaunchAppArgs>) -> CallToolResult {
+        let (d,c,p)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone());
+        struct CancelLaunch(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelLaunch{fn drop(&mut self){self.0.store(true,std::sync::atomic::Ordering::Release);}}
+        let cancel=CancelLaunch(Arc::new(std::sync::atomic::AtomicBool::new(false)));let flag=cancel.0.clone();
+        let result=tokio::task::spawn_blocking(move||d.computer.launch_app(&c,&p,args,&flag)).await.unwrap_or_else(|_|Err(crate::computer_use::fail("Launch worker failed; inspect actual state before retry")));
+        if let Err(_)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_launch_app"),None,"computer_launch_app",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&crate::computer_use::fail("Launch audit failed; inspect actual state before retry"));}
+        match result{Ok(receipt)=>ok_structured(&receipt),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Get non-sensitive Computer Use readiness: whether desktop standing permission is enabled, whether a target session exists, remaining time, actions, busy state and whether a fresh observation is available. Cannot grant permissions.",
+        annotations(read_only_hint = true)
+    )]
+    fn computer_session_status(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        let result=self.mcp_diagnostics.computer.remote_status(&self.core,&self.agent_policy);
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_session_status"),None,"computer_session_status",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(v)=>ok_structured(&v),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Search only the latest unused authorized Computer Use observation by optional case-insensitive name substring, exact role and/or exact supported pattern. Requires session_id and observation_id. Returns matching visible elements; does not navigate or perform input.",
+        annotations(read_only_hint = true)
+    )]
+    async fn computer_find_elements(&self, Parameters(args): Parameters<crate::computer_use::FindElementsArgs>) -> CallToolResult {
+        let (d,c,p)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone());
+        let result=tokio::task::spawn_blocking(move||d.computer.find_elements(&c,&p,args)).await.unwrap_or_else(|_|Err(crate::computer_use::fail("Element search worker failed")));
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_find_elements"),None,"computer_find_elements",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(v)=>ok_structured(&serde_json::json!({"elements":v,"source":"latest observation; not a live query"})),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Wait up to 500–8000 ms for the exact current Computer Use session's window to become foreground. Read-only, no activation or input. Returns ready and status; aborts on session change, expiry, Pause or revocation. Observe before input.",
+        annotations(read_only_hint = true)
+    )]
+    async fn computer_wait_for_window(&self, Parameters(args): Parameters<crate::computer_use::WaitWindowArgs>) -> CallToolResult {
+        let result: Result<serde_json::Value,lc_core::error::CoreError>=async {
+            args.validate()?;
+            let deadline=std::time::Instant::now()+std::time::Duration::from_millis(args.timeout_ms);
+            loop {
+                let status=self.mcp_diagnostics.computer.window_wait_status(&self.core,&self.agent_policy,&args.session_id)?;
+                let ready=status.target_foreground==Some(true)&&!status.busy;
+                if ready||std::time::Instant::now()>=deadline {
+                    return Ok(serde_json::json!({"ready":ready,"status":status}));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200).min(deadline.saturating_duration_since(std::time::Instant::now()))).await;
+            }
+        }.await;
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_wait_for_window"),None,"computer_wait_for_window",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(v)=>ok_structured(&v),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Wait for a visible matching element in the approved foreground window. Requires session_id and a non-empty name substring, role or pattern. Bounded to 500–8000 ms soft timeout and at most four fresh observations; no input. Returns matched flag and the latest screenshot/tree, never retries an action.",
+        annotations(read_only_hint = true)
+    )]
+    async fn computer_wait_for_element(&self, Parameters(args): Parameters<crate::computer_use::WaitElementArgs>) -> CallToolResult {
+        let result=async {
+            args.validate()?;
+            let deadline=std::time::Instant::now()+std::time::Duration::from_millis(args.timeout_ms);
+            for attempt in 0..4 {
+                let (d,c,p,provider,id)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone(),self.capture_provider.clone(),args.session_id.clone());
+                let (meta,png)=tokio::task::spawn_blocking(move||d.computer.observe(&c,&p,provider.as_ref(),Some(&id))).await.map_err(|_|crate::computer_use::fail("Wait observation worker failed"))??;
+                let matched=meta.elements.iter().filter(|e|args.matches(e)).map(|e|e.id).collect::<Vec<_>>();
+                if !matched.is_empty()||attempt==3||std::time::Instant::now()>=deadline{
+                    return Ok((meta,png,matched));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500).min(deadline.saturating_duration_since(std::time::Instant::now()))).await;
+            }
+            Err(crate::computer_use::fail("Wait ended unexpectedly"))
+        }.await;
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_wait_for_element"),None,"computer_wait_for_element",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok((meta,png,ids))=>CallToolResult::success(vec![ContentBlock::image(png,"image/png"),ContentBlock::text(serde_json::json!({"matched":!ids.is_empty(),"element_ids":ids,"observation":meta}).to_string())]),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "End the current target session using its session_id and invalidate its observations. Does not turn off desktop standing permission; only local Settings, Pause or disconnect can revoke that permission. Already submitted actions cannot be undone."
+    )]
+    fn computer_end_session(&self, Parameters(args): Parameters<crate::computer_use::EndSessionArgs>) -> CallToolResult {
+        let result=self.mcp_diagnostics.computer.end_session(args);
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_end_session"),None,"computer_end_session",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(())=>ok_structured(&serde_json::json!({"ended":true})),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Observe the selected window; if no target has been selected, use the foreground window with desktop Computer Use enabled. Never silently switch to another window after a failed focus. The target must be foreground. Returns screenshot coordinates, a one-use observation ID and a bounded UI Automation tree. Input remains bound to that window and frame. Use after every computer_action.",
+        annotations(read_only_hint = true)
+    )]
+    async fn computer_observe(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        let (d,c,p,provider)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone(),self.capture_provider.clone());
+        let result=tokio::task::spawn_blocking(move||d.computer.observe(&c,&p,provider.as_ref(),None)).await
+            .unwrap_or_else(|_|Err(crate::computer_use::fail("Observation worker failed")));
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_observe"),None,"computer_observe",
+            if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{
+            Ok((meta,png))=>CallToolResult::success(vec![ContentBlock::image(png,"image/png"),ContentBlock::text(serde_json::to_string(&meta).unwrap_or_default())]),
+            Err(e)=>err_result(&e)
+        }
+    }
+
+    #[tool(
+        description = "Activate the selected window. With desktop Computer Use enabled, optionally pass target_id of a window from list_capture_targets (any monitor); otherwise only the existing approved window can be focused. With standing permission, omitting target_id can renew an expired session for the same pinned window, never a different window. If Windows denies activation, the target stays selected and its taskbar button may flash. Ask the user to click it; never redirect input to another window. Observe afterward."
+    )]
+    async fn computer_focus(&self, Parameters(args): Parameters<crate::computer_use::FocusArgs>) -> CallToolResult {
+        let (d,c,p)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone());
+        struct CancelFocus(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelFocus{fn drop(&mut self){self.0.store(true,std::sync::atomic::Ordering::Release);}}
+        let cancel=CancelFocus(Arc::new(std::sync::atomic::AtomicBool::new(false)));let flag=cancel.0.clone();
+        let result=tokio::task::spawn_blocking(move||{
+            #[cfg(windows)]
+            if let Some(target)=args.target_id.as_deref(){let id=d.computer.select_full_target(&c,&p,Some(target))?;return d.computer.focus_expected(&c,&p,&flag,Some(&id));}
+            d.computer.focus(&c,&p,&flag)
+        }).await.unwrap_or_else(|_|Err(crate::computer_use::fail("Focus worker failed")));
+        if let Err(e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_focus"),None,"computer_focus",if result.is_ok(){"allow"}else{"deny"},result.as_ref().err().map(|e|e.code.as_str()),None,None){return err_result(&e);}
+        match result{Ok(receipt)=>ok_structured(&receipt),Err(e)=>err_result(&e)}
+    }
+
+    #[tool(
+        description = "Submit one bounded input action to the locally approved Windows window. Requires session_id and unused observation_id from computer_observe. Coordinates refer to returned image pixels. Returns an updated screenshot/UI tree when available; if post-observation fails, observe again, never replay input. Keyboard is limited to non-password focus and allowed application keys. Use click_element for a verified coordinate click or invoke_element, set_value, set_checked, select_element, set_expanded when the observation advertises that UI Automation pattern. Do not bypass scope or user consent."
+    )]
+    async fn computer_action(&self, Parameters(args): Parameters<crate::computer_use::ActionArgs>) -> CallToolResult {
+        let label=args.action.label();
+        let (d,c,p,provider)=(self.mcp_diagnostics.clone(),self.core.clone(),self.agent_policy.clone(),self.capture_provider.clone());
+        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CancelOnDrop{fn drop(&mut self){self.0.store(true,std::sync::atomic::Ordering::Release);}}
+        let cancel=CancelOnDrop(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let flag=cancel.0.clone();
+        let result=tokio::task::spawn_blocking(move||{
+            let id=args.session_id.clone();
+            let receipt=d.computer.action(&c,&p,provider.as_ref(),args,&flag)?;
+            let observation=if flag.load(std::sync::atomic::Ordering::Acquire){Err(crate::computer_use::fail("Request cancelled after submission"))}else{
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                d.computer.observe(&c,&p,provider.as_ref(),Some(&id))
+            };
+            Ok((receipt,observation))
+        }).await.unwrap_or_else(|_|Err(crate::computer_use::fail("Input worker failed; inspect state before retrying")));
+        if let Err(_e)=lc_core::audit::record_simple(&self.core.db,"mcp",Some("computer_action"),None,"computer_action",
+            if result.is_ok(){"allow"}else if result.as_ref().err().is_some_and(|e|matches!(e.code,ErrorCode::ComputerUseDenied|ErrorCode::AccessPaused)){"deny"}else{"error"},result.as_ref().err().map(|e|e.code.as_str()),None,Some(serde_json::json!({"action":label}))){return err_result(&crate::computer_use::fail("Outcome audit failed; input may already have occurred. Observe actual state before any retry."));}
+        match result{
+            Ok((receipt,Ok((meta,png))))=>CallToolResult::success(vec![ContentBlock::image(png,"image/png"),ContentBlock::text(serde_json::json!({"receipt":receipt,"observation":meta,"next_step":"Verify actual UI outcome before choosing the next action."}).to_string())]),
+            Ok((receipt,Err(error)))=>ok_structured(&serde_json::json!({"receipt":receipt,"observation_error":error.code.as_str(),"next_step":"Action completed or was already satisfied; do not replay. Call computer_observe to inspect state."})),
+            Err(e)=>err_result(&e)
         }
     }
 
@@ -1003,8 +1194,7 @@ impl WorkspaceServer {
 
     #[tool(
         description = "Capture one PNG frame from a target returned by list_capture_targets. Requires explicit screen-capture enablement; Pause always wins. Returns an MCP image block plus dimensions, encoded byte count, and SHA-256 metadata. Never use execution tools to bypass a disabled capture capability.",
-        annotations(read_only_hint = true),
-        output_schema = schema_for_output::<CaptureMetadataOutput>()
+        annotations(read_only_hint = true)
     )]
     fn capture_screen(&self, Parameters(a): Parameters<CaptureScreenArgs>) -> CallToolResult {
         let snapshot = self.agent_policy.snapshot();
@@ -1095,17 +1285,30 @@ impl WorkspaceServer {
                     encoded_bytes: image.png_bytes.len(),
                     sha256,
                 };
-                let json = serde_json::to_value(&metadata).unwrap_or(serde_json::Value::Null);
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&image.png_bytes);
-                let mut result = CallToolResult::success(vec![
+                CallToolResult::success(vec![
                     ContentBlock::image(encoded, "image/png"),
                     ContentBlock::text(serde_json::to_string_pretty(&metadata).unwrap_or_default()),
-                ]);
-                result.structured_content = Some(json);
-                result
+                ])
             }
             Err(e) => err_result(&e),
         }
+    }
+
+    #[tool(
+        description = "Test whether ChatGPT can render a minimal static MCP UI resource. Does not capture the screen, access files, or send image data. Use to diagnose screenshot widget loading.",
+        annotations(read_only_hint = true)
+    )]
+    fn test_screenshot_viewer(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        let paused = self.core.pause.is_paused();
+        let error = paused.then(|| CoreError::new(ErrorCode::AccessPaused, "access is paused by the user"));
+        if let Err(e) = lc_core::audit::record_simple(
+            &self.core.db, "mcp", Some("test_screenshot_viewer"), None,
+            "test_screenshot_viewer", if paused {"deny"} else {"allow"},
+            error.as_ref().map(|e| e.code.as_str()), None, None,
+        ) { return err_result(&e); }
+        if let Some(e) = error { return err_result(&e); }
+        CallToolResult::success(vec![ContentBlock::text("UI probe returned. Only the user can confirm whether the card displays UI probe loaded and MCP Apps bridge connected.")])
     }
 
     #[tool(
@@ -1330,16 +1533,36 @@ impl WorkspaceServer {
         annotations(read_only_hint = false),
         output_schema = schema_for_output::<ExecutionOutput>()
     )]
-    fn run_command(&self, Parameters(a): Parameters<RunCommandArgs>) -> CallToolResult {
+    async fn run_command(&self, Parameters(a): Parameters<RunCommandArgs>) -> CallToolResult {
+        let Some(permit)=self.mcp_diagnostics.tasks.try_reserve_worker() else {
+            return self.execution_busy("run_command",&a.workspace_id);
+        };
+        let server=self.clone();
+        match tokio::task::spawn_blocking(move||{let _permit=permit;server.run_command_sync(a)}).await {
+            Ok(result)=>result,
+            Err(_)=>err_result(&CoreError::new(ErrorCode::ExecutionFailed,"Command worker failed")),
+        }
+    }
+
+    // Reject overload before allocating a blocking worker. Preserve the same
+    // authorization/audit path (including Pause and unknown workspace errors).
+    fn execution_busy(&self,tool:&str,workspace:&str)->CallToolResult{
+        match lc_core::pipeline::run_tool_with_capability::<()>(&self.core,tool,workspace,RequiredCapability::Execute,None,None,|_,_|Err(CoreError::new(ErrorCode::ExecutionBusy,"Four command workers are already admitted; try again after one finishes"))){
+            Err(error)=>err_result(&error),
+            Ok(())=>err_result(&CoreError::new(ErrorCode::ExecutionBusy,"Execution capacity reached")),
+        }
+    }
+
+    fn run_command_sync(&self, a:RunCommandArgs) -> CallToolResult {
         let detail_ctx = serde_json::json!({ "program": &a.program });
-        match lc_core::pipeline::run_tool_with_capability(
+        match lc_core::pipeline::run_tool_with_policy_snapshot(
             &self.core,
             "run_command",
             &a.workspace_id,
             RequiredCapability::Execute,
             None,
             Some(detail_ctx),
-            |_ws, root| {
+            |ws, root, unrestricted| {
                 // Note: powershell/pwsh are not on the approved-command list,
                 // so the policy layer already rejects them — the only path to
                 // PowerShell is run_powershell below.
@@ -1348,10 +1571,16 @@ impl WorkspaceServer {
                     args: a.args.clone(),
                     cwd: a.cwd.clone(),
                     timeout_ms: a.timeout_ms,
-                    unrestricted: self.core.unrestricted.get(),
+                    unrestricted,
                 };
-                let result =
-                    crate::execution::runner::run_command(root, req).map_err(execution_error)?;
+                let tag=self.mcp_diagnostics.tasks.fingerprint((&a.program,&a.args,&a.cwd,a.timeout_ms,req.unrestricted));
+                let mut task=self.mcp_diagnostics.tasks.begin_tagged("run_command",&ws.id,Some(tag)).ok_or_else(||CoreError::new(ErrorCode::ExecutionBusy,"Four commands are already active; try again after one finishes"))?;
+                let result=match crate::execution::runner::run_command_controlled(root,req,Some(&task)){
+                    Ok(result)=>result,
+                    Err(error)=>{task.complete(if error.code=="COMMAND_CANCELLED"{"cancelled"}else{"failed"});return Err(execution_error(error));}
+                };
+                task.complete(if result.cancelled {"cancelled"}else if result.timed_out {"timeout"}else if result.exit_code==Some(0) {"success"}else{"failed"});
+                if result.cancelled {return Err(CoreError::new(ErrorCode::CommandCancelled,"Command cancelled by the desktop user"));}
                 let audited = Audited::new(ExecutionOutput {
                     exit_code: result.exit_code,
                     stdout: result.stdout,
@@ -1384,26 +1613,30 @@ impl WorkspaceServer {
         annotations(read_only_hint = false),
         output_schema = schema_for_output::<ExecutionOutput>()
     )]
-    fn run_powershell(&self, Parameters(a): Parameters<RunPowerShellArgs>) -> CallToolResult {
+    async fn run_powershell(&self, Parameters(a): Parameters<RunPowerShellArgs>) -> CallToolResult {
+        let Some(permit)=self.mcp_diagnostics.tasks.try_reserve_worker() else {
+            return self.execution_busy("run_powershell",&a.workspace_id);
+        };
+        let server=self.clone();
+        match tokio::task::spawn_blocking(move||{let _permit=permit;server.run_powershell_sync(a)}).await {
+            Ok(result)=>result,
+            Err(_)=>err_result(&CoreError::new(ErrorCode::ExecutionFailed,"Command worker failed")),
+        }
+    }
+
+    fn run_powershell_sync(&self, a:RunPowerShellArgs) -> CallToolResult {
         use lc_core::ops::sha256_hex;
         let script_bytes = a.script.as_bytes();
         let script_sha256 = sha256_hex(script_bytes);
         let detail_ctx = serde_json::json!({ "script_bytes": script_bytes.len() });
-        // Unrestricted access skips the FullPowerShell workspace-mode gate.
-        let unrestricted = self.core.unrestricted.get();
-        let detail_ctx = if unrestricted {
-            serde_json::json!({ "script_bytes": script_bytes.len(), "unrestricted": true })
-        } else {
-            detail_ctx
-        };
-        match lc_core::pipeline::run_tool_with_capability(
+        match lc_core::pipeline::run_tool_with_policy_snapshot(
             &self.core,
             "run_powershell",
             &a.workspace_id,
             RequiredCapability::Execute,
             None,
             Some(detail_ctx),
-            |ws, root| {
+            |ws, root, unrestricted| {
                 if !unrestricted
                     && ws.execution_mode != lc_core::models::ExecutionMode::FullPowerShell
                 {
@@ -1418,8 +1651,14 @@ impl WorkspaceServer {
                     timeout_ms: a.timeout_ms,
                     unrestricted,
                 };
-                let result = crate::execution::runner::run_power_shell(root, req)
-                    .map_err(execution_error)?;
+                let tag=self.mcp_diagnostics.tasks.fingerprint((&a.script,&a.cwd,a.timeout_ms,req.unrestricted));
+                let mut task=self.mcp_diagnostics.tasks.begin_tagged("run_powershell",&ws.id,Some(tag)).ok_or_else(||CoreError::new(ErrorCode::ExecutionBusy,"Four commands are already active; try again after one finishes"))?;
+                let result=match crate::execution::runner::run_power_shell_controlled(root,req,Some(&task)){
+                    Ok(result)=>result,
+                    Err(error)=>{task.complete(if error.code=="COMMAND_CANCELLED"{"cancelled"}else{"failed"});return Err(execution_error(error));}
+                };
+                task.complete(if result.cancelled {"cancelled"}else if result.timed_out {"timeout"}else if result.exit_code==Some(0) {"success"}else{"failed"});
+                if result.cancelled {return Err(CoreError::new(ErrorCode::CommandCancelled,"Command cancelled by the desktop user"));}
                 Ok(Audited::new(ExecutionOutput {
                     exit_code: result.exit_code,
                     stdout: result.stdout,
@@ -1447,18 +1686,286 @@ impl WorkspaceServer {
     }
 }
 
+/// The tool schema is static for the lifetime of the process, so modern MCP
+/// clients can safely keep a discovered list fresh across adjacent chat turns.
+/// Five minutes matches the cache-hint example in SEP-2549 while remaining
+/// short enough that a restarted/reconfigured connector refreshes promptly.
+const TOOL_LIST_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+const SCREENSHOT_UI_URI: &str = "ui://local-workspace/screenshot-v2.html";
+// Allow cached tool descriptors to resolve during the upgrade window.
+const SCREENSHOT_UI_LEGACY_URI: &str = "ui://local-workspace/screenshot-v1.html";
+const SCREENSHOT_UI_MIME: &str = "text/html;profile=mcp-app";
+const UI_PROBE_URI: &str = "ui://local-workspace/ui-probe-v1.html";
+const UI_PROBE_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MCP UI test</title></head><body><main><h2>UI probe loaded</h2><p>Static resource rendered. No screenshot or external assets.</p><p id="bridge" role="status">Waiting for MCP Apps bridge…</p></main><script>
+(() => {
+  const host=window.parent;
+  const status=document.getElementById('bridge');
+  window.addEventListener('message',e=>{
+    if(e.source!==host||e.data?.jsonrpc!=='2.0')return;
+    if(e.data.id===1){
+      if(e.data.error){status.textContent='Host rejected initialization';return;}
+      if(e.data.result){
+        status.textContent='MCP Apps bridge connected';
+        host.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized'},'*');
+        host.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{width:document.documentElement.clientWidth,height:Math.ceil(document.body.getBoundingClientRect().height)+16}},'*');
+      }
+    }
+  });
+  if(host!==window)host.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'MCP UI probe',version:'1.0.0'},appCapabilities:{availableDisplayModes:['inline']}}},'*');
+})();
+</script></body></html>"#;
+
+fn widget_resource_meta(description: &str) -> rmcp::model::MetaObject {
+    rmcp::model::MetaObject(
+        serde_json::json!({
+            "ui": { "prefersBorder": true, "csp": { "connectDomains": [], "resourceDomains": [] } },
+            "openai/widgetPrefersBorder": true,
+            "openai/widgetCSP": { "connect_domains": [], "resource_domains": [] },
+            "openai/widgetDescription": description,
+            "openai/ui": { "availableDisplayModes": ["inline"] }
+        })
+        .as_object()
+        .expect("static metadata")
+        .clone(),
+    )
+}
+
 #[tool_handler]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for WorkspaceServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        self.mcp_diagnostics
+            .record_tool_call(self.handler_instance_id, request.name.as_ref());
+        let router = Self::cached_tool_router();
+        if !self.mcp_diagnostics.usage.is_enabled() {
+            let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+            return router.call(context).await;
+        }
+        let known_tool = router.has_route(request.name.as_ref());
+        let tool = if known_tool { request.name.to_string() } else { "(unknown tool)".into() };
+        // Workspace IDs are validated before storing; unknown or arbitrary
+        // arguments must never become persisted analytics labels.
+        let workspace = if known_tool {
+            request.arguments.as_ref().and_then(|a| a.get("workspace_id"))
+                .and_then(|v| v.as_str())
+                .filter(|id| id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+                .and_then(|id| lc_core::workspace_repo::get_workspace(&self.core.db, id).ok())
+                .map(|ws| ws.id).unwrap_or_default()
+        } else { String::new() };
+        let execution_tool=matches!(tool.as_str(),"run_command"|"run_powershell");
+        let guard = self.mcp_diagnostics.usage.begin(tool, workspace, crate::usage::Payload::measure(&request));
+        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let result = router.call(context).await;
+        use rmcp::model::CallToolResponse;
+        let (outcome, payload) = match &result {
+            Ok(CallToolResponse::Complete(value)) => {
+                let outcome = if value.is_error == Some(true) {
+                    let code = value.content.first().and_then(|c| c.as_text())
+                        .filter(|c| c.text.len() <= 8192)
+                        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.text).ok())
+                        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned));
+                    match code.as_deref() {
+                        Some("EXECUTION_BUSY" | "ACCESS_PAUSED" | "READ_DISABLED" | "WRITE_DISABLED" | "EXECUTE_DISABLED" |
+                            "COMMAND_NOT_ALLOWED" | "POWERSHELL_DISABLED" | "PATH_OUTSIDE_WORKSPACE" |
+                            "SENSITIVE_FILE_BLOCKED" | "COMPUTER_USE_DENIED" | "SCREEN_CAPTURE_DISABLED" | "BROWSER_AUTOMATION_DISABLED" |
+                            "SETTINGS_ELEVATION_REQUIRES_USER" | "BROWSER_UPLOAD_DENIED" | "BROWSER_DOWNLOAD_DENIED") => "blocked",
+                        Some("COMMAND_TIMEOUT" | "BROWSER_NAVIGATION_TIMEOUT" | "BROWSER_ACTION_TIMEOUT") => "timeout",
+                        Some("COMMAND_CANCELLED") => "cancelled",
+                        _ => "failed",
+                    }
+                } else if execution_tool {
+                    crate::execution::tasks::completed_outcome(value.structured_content.as_ref())
+                } else { "success" };
+                (outcome, crate::usage::Payload::measure(value))
+            },
+            Ok(CallToolResponse::InputRequired(value)) => ("incomplete", crate::usage::Payload::measure(value)),
+            Ok(CallToolResponse::Task(value)) => ("incomplete", crate::usage::Payload::measure(value)),
+            Err(error) => ("failed", crate::usage::Payload::measure(error)),
+            // Future non-exhaustive rmcp response variants are not falsely
+            // reported as completed successful calls.
+            Ok(_) => ("incomplete", crate::usage::Payload::default()),
+        };
+        guard.finish(outcome, payload);
+        result
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let tools = Self::public_tools();
+        let protocol_version = context
+            .protocol_version()
+            .map(|version| format!("{version:?}"));
+        self.mcp_diagnostics
+            .record_tools_list(self.handler_instance_id, protocol_version, tools);
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: tools.to_vec(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(TOOL_LIST_CACHE_TTL_MS),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
+    async fn on_initialized(&self, context: rmcp::service::NotificationContext<rmcp::RoleServer>) {
+        // NotificationContext carries no request meta; the negotiated version
+        // lives in the completed-handshake peer info (same fallback that
+        // RequestContext::protocol_version uses).
+        self.mcp_diagnostics.record_initialized(
+            self.handler_instance_id,
+            context
+                .peer
+                .peer_info()
+                .map(|info| format!("{:?}", info.protocol_version)),
+        );
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
+        self.mcp_diagnostics.record_resources_list(self.handler_instance_id);
+        Ok(ListResourcesResult::with_all_items(vec![
+            Resource::new(SCREENSHOT_UI_URI, "Screenshot viewer")
+                .with_mime_type(SCREENSHOT_UI_MIME),
+            Resource::new(SCREENSHOT_UI_LEGACY_URI, "Screenshot viewer (cached descriptor compatibility)")
+                .with_mime_type(SCREENSHOT_UI_MIME),
+            Resource::new(UI_PROBE_URI, "Static screenshot viewer diagnostic")
+                .with_mime_type(SCREENSHOT_UI_MIME),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+        let html = match request.uri.as_str() {
+            SCREENSHOT_UI_URI | SCREENSHOT_UI_LEGACY_URI => Some(include_str!("screenshot_viewer.html")),
+            UI_PROBE_URI => Some(UI_PROBE_HTML),
+            _ => None,
+        };
+        self.mcp_diagnostics.record_resource_read(self.handler_instance_id, &request.uri, html.is_some());
+        let Some(html) = html else {
+            return Err(rmcp::ErrorData::invalid_params("Unknown resource", None));
+        };
+        if request.uri == UI_PROBE_URI {
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(html, request.uri)
+                    .with_mime_type(SCREENSHOT_UI_MIME)
+                    .with_meta(widget_resource_meta(
+                        "Static MCP Apps UI bridge probe. No network requests or images.",
+                    )),
+            ])
+            .into());
+        }
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(html, request.uri)
+                .with_mime_type(SCREENSHOT_UI_MIME)
+                .with_meta(widget_resource_meta(
+                    "Displays the screenshot returned by capture_screen with fit and actual-size controls. No network requests.",
+                )),
+        ])
+        .into())
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(
             ServerCapabilities::builder()
                 .enable_prompts()
                 .enable_tools()
+                .enable_resources()
                 .build(),
         )
         .with_instructions(crate::agent_skills::AGENT_INSTRUCTIONS)
     }
+}
+
+async fn mcp_http_diagnostics(
+    State(diagnostics): State<Arc<McpDiagnostics>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let started = std::time::Instant::now();
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    let request_session = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let response = next.run(request).await;
+    let response_session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if path == "/mcp" || path == "/" {
+        diagnostics.usage.http(response.status().as_u16(), started.elapsed().as_millis() as u64);
+    }
+    diagnostics.record_http_request(
+        &method,
+        &path,
+        request_session.as_deref(),
+        response_session.as_deref(),
+        response.status().as_u16(),
+        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    );
+    response
+}
+
+/// Assembles the production `/mcp` router: the rmcp service wrapped by the
+/// outermost diagnostics recorder (so events show the headers clients
+/// actually sent). Public so the integration suite exercises the exact
+/// shipped stack.
+pub fn mcp_router(
+    service: StreamableHttpService<WorkspaceServer, NeverSessionManager>,
+    mcp_diagnostics: Arc<McpDiagnostics>,
+) -> Router {
+    Router::new()
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(
+            mcp_diagnostics,
+            mcp_http_diagnostics,
+        ))
+}
+
+/// Production Streamable HTTP configuration.
+///
+/// Local Workspaces is stateless at the MCP transport layer: durable state is
+/// held in shared Arc-backed services (database, policy, browser service), not
+/// in per-protocol-session handlers. `legacy_session_mode = false` routes every
+/// POST through rmcp's stateless path (`OneshotTransport` per request) — no
+/// `Mcp-Session-Id` is ever minted, so none can go stale. rmcp's
+/// `NeverSessionManager` backs this mode and rejects any accidental session
+/// operation, expressing the "sessions are never used" invariant in the type.
+/// Modern MCP 2026-07-28 requests are stateless in rmcp regardless of this
+/// flag; this explicitly gives legacy protocol versions the same lifecycle.
+///
+/// Root-cause note: the observed ChatGPT "Resource not found: Local_Workspaces"
+/// namespace drop happens in ChatGPT's host tool-registry before any request
+/// reaches this server, and this stateless configuration does NOT claim to fix
+/// it. It removes an independent server vulnerability: rmcp's legacy
+/// `LocalSessionManager` evicts idle sessions after 300s, after which every
+/// request on the old session id gets a spec-mandated HTTP 404 (reproduced by
+/// `default_session_config_evicts_idle_session_with_404` in the integration
+/// suite). With sessions gone, that 404 class cannot occur at all.
+pub fn streamable_http_config() -> StreamableHttpServerConfig {
+    let mut config = StreamableHttpServerConfig::default();
+    config.allowed_hosts = vec![]; // public tunnel Host; server itself remains loopback-only
+    config.legacy_session_mode = false;
+    config
 }
 
 /// Bind axum to a free loopback port and serve /mcp. Returns the chosen port.
@@ -1472,30 +1979,119 @@ pub async fn serve(
     agent_policy: Arc<crate::settings::AgentPolicyState>,
     agent_settings: Arc<crate::settings::AgentSettingsController>,
     browser: Arc<dyn crate::browser::lightpanda::BrowserNativeCaller>,
+    mcp_diagnostics: Arc<McpDiagnostics>,
 ) -> std::io::Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let mut config = StreamableHttpServerConfig::default();
-    config.allowed_hosts = vec![]; // empty = Host validation off (see doc comment)
+    let config = streamable_http_config();
     let capture_provider: Arc<dyn ScreenCaptureProvider> = Arc::new(SystemScreenCaptureProvider);
+    let diagnostics_for_server = mcp_diagnostics.clone();
     let service = StreamableHttpService::new(
         move || {
-            Ok(WorkspaceServer::new(
+            Ok(WorkspaceServer::new_with_diagnostics(
                 core.clone(),
                 agent_policy.clone(),
                 agent_settings.clone(),
                 browser.clone(),
                 capture_provider.clone(),
+                diagnostics_for_server.clone(),
             ))
         },
-        LocalSessionManager::default().into(),
+        Arc::new(NeverSessionManager::default()),
         config,
     );
-    let app = Router::new().nest_service("/mcp", service);
+    let app = mcp_router(service, mcp_diagnostics);
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             eprintln!("mcp server error: {e}");
         }
     });
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_registry_preserves_all_routes_and_ui_descriptors() {
+        let fresh = WorkspaceServer::tool_router().list_all();
+        let cached = WorkspaceServer::public_tools();
+        assert_eq!(fresh.len(), cached.len());
+        assert!(std::ptr::eq(cached, WorkspaceServer::public_tools()));
+        for tool in fresh {
+            let advertised = cached.iter().find(|t| t.name == tool.name).unwrap();
+            assert_eq!(advertised.input_schema, tool.input_schema);
+            assert_eq!(advertised.output_schema, tool.output_schema);
+            assert!(WorkspaceServer::cached_tool_router().has_route(tool.name.as_ref()));
+        }
+        let capture = cached.iter().find(|t|t.name=="capture_screen").unwrap();
+        assert_eq!(capture.meta.as_ref().unwrap().0["openai/outputTemplate"], SCREENSHOT_UI_URI);
+    }
+
+    /// Regression for the turn-2 namespace drop: Local Workspaces carries all
+    /// durable state in shared Arc-backed services, so legacy MCP clients must
+    /// not create protocol sessions. A session id adds lifecycle coupling that
+    /// can become stale when the host resets/re-initializes between turns.
+    #[test]
+    fn production_http_config_disables_legacy_sessions() {
+        assert!(
+            !streamable_http_config().legacy_session_mode,
+            "legacy MCP protocol sessions must stay disabled for this stateless server"
+        );
+    }
+
+    /// Tool discovery is static for the lifetime of this process. Advertising
+    /// an immediately-stale list (`ttlMs = 0`) needlessly forces hosts to
+    /// refresh their tool registry at chat-turn boundaries. Enforced at
+    /// compile time (`const` assertion), so a zero/negative TTL cannot even
+    /// build.
+    const _: () = assert!(
+        TOOL_LIST_CACHE_TTL_MS > 0,
+        "tools/list must remain fresh across ordinary adjacent chat turns"
+    );
+
+    #[test]
+    fn widget_resource_meta_sets_consistent_csp_and_ui_fields() {
+        let meta = widget_resource_meta("Test widget");
+        assert_eq!(meta.0["ui"]["prefersBorder"], true);
+        assert_eq!(meta.0["ui"]["csp"]["connectDomains"], serde_json::json!([]));
+        assert_eq!(meta.0["ui"]["csp"]["resourceDomains"], serde_json::json!([]));
+        assert_eq!(meta.0["openai/widgetPrefersBorder"], true);
+        assert_eq!(meta.0["openai/widgetCSP"]["connect_domains"], serde_json::json!([]));
+        assert_eq!(meta.0["openai/widgetCSP"]["resource_domains"], serde_json::json!([]));
+        assert_eq!(meta.0["openai/widgetDescription"], "Test widget");
+        assert_eq!(
+            meta.0["openai/ui"]["availableDisplayModes"],
+            serde_json::json!(["inline"])
+        );
+    }
+
+    #[test]
+    fn screenshot_viewer_html_contains_link_bridge_and_invariants() {
+        let html = include_str!("screenshot_viewer.html");
+        for needle in [
+            "id=\"status\"",
+            "id=\"link-error\"",
+            "id=\"viewer\"",
+            "id=\"viewport\"",
+            "id=\"screenshot\"",
+            "id=\"dimensions\"",
+            "id=\"fit\"",
+            "id=\"actual\"",
+            "toolResponseMetadata",
+            "ui/initialize",
+            "ui/notifications/tool-result",
+            "ui/resource-teardown",
+            "ui/open-link",
+            "window.openai?.openExternal",
+            "validateHttpUrl",
+            "data-open-url",
+        ] {
+            assert!(
+                html.contains(needle),
+                "screenshot_viewer.html missing expected symbol/invariant: {needle}"
+            );
+        }
+    }
 }

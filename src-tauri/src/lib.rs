@@ -1,14 +1,20 @@
 mod agent_skills;
+pub mod computer_use;
+#[cfg(windows)] mod computer_native;
 pub mod browser;
 mod commands;
 pub mod connection;
 mod execution;
+pub mod mcp_diagnostics;
+pub use mcp_usage as usage;
 mod process_job;
+mod monitoring;
 pub mod screen_capture;
 pub mod secret_store;
 pub mod server;
 pub mod settings;
 pub mod tray;
+pub mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,9 +22,13 @@ use tauri::Manager;
 
 pub struct AppState {
     pub core: Arc<lc_core::CoreServices>,
+    pub pause_operation: tokio::sync::Mutex<()>,
+    pub settings_operation: tokio::sync::Mutex<()>,
+    pub update_operation: tokio::sync::Mutex<()>,
     pub port: u16,
     pub agent_policy: Arc<settings::AgentPolicyState>,
     pub agent_settings: Arc<settings::AgentSettingsController>,
+    pub mcp_diagnostics: Arc<mcp_diagnostics::McpDiagnostics>,
     pub browser: Arc<browser::lightpanda::LightpandaNativeService>,
     /// Typed WSL2/Lightpanda runtime provisioner. Construction is lazy and
     /// never downloads/installs; only session startup or explicit setup /
@@ -132,17 +142,28 @@ pub fn run() {
                 browser::types::BrowserRuntimeSettings::from(&app_settings),
             );
 
+            let mcp_diagnostics = Arc::new(mcp_diagnostics::McpDiagnostics::new());
+            // Preserve the legacy diagnostic file; only new v2 logs rotate.
+            mcp_diagnostics.set_log_file(dir.join("mcp_diagnostics.v2.jsonl"));
+            if let Err(error) = mcp_diagnostics.usage.start(dir.join("mcp_usage.sqlite3")) {
+                eprintln!("Usage analytics unavailable: {error}");
+            }
             let port = tauri::async_runtime::block_on(server::serve(
                 core.clone(),
                 agent_policy.clone(),
                 agent_settings.clone(),
                 browser.clone(),
+                mcp_diagnostics.clone(),
             ))?;
             app.manage(AppState {
                 core: core.clone(),
+                pause_operation: tokio::sync::Mutex::new(()),
+                settings_operation: tokio::sync::Mutex::new(()),
+                update_operation: tokio::sync::Mutex::new(()),
                 port,
                 agent_policy: agent_policy.clone(),
                 agent_settings,
+                mcp_diagnostics: mcp_diagnostics.clone(),
                 browser,
                 browser_runtime_manager,
             });
@@ -159,16 +180,18 @@ pub fn run() {
             // preference (covers registry edits and setting races).
             sync_autostart(app.handle(), app_settings.launch_on_startup);
 
-            let tailscale_manager = connection::manager::ConnectionManager::with_parts(
+            let tailscale_manager = connection::manager::ConnectionManager::with_parts_and_pause(
                 std::sync::Arc::new(connection::manager::ProcessSidecarDriver),
                 std::sync::Arc::new(connection::manager::ReqwestHealthVerifier),
-                connection::manager::ConnectionManager::tauri_emitter(app.handle().clone()),
+                monitoring::status_emitter(app.handle().clone(), mcp_diagnostics.clone()),
                 connection::secrets::CapabilitySecretStore::new(dir.clone()),
                 dir.join("tailscale"),
                 app_settings.tailscale_hostname.clone(),
                 port,
+                core.pause.clone(),
             );
             app.manage(tailscale_manager);
+            monitoring::start(app.handle().clone(), mcp_diagnostics);
 
             tray::build(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
 
@@ -194,6 +217,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::add_workspace,
+            commands::set_workspace_profile,
             commands::list_drives,
             commands::list_workspaces,
             commands::set_capabilities,
@@ -201,6 +225,18 @@ pub fn run() {
             commands::remove_workspace,
             commands::set_paused,
             commands::recent_audit,
+            commands::audit_history_page,
+            commands::usage_snapshot,
+            commands::computer_status,
+            commands::computer_list_windows,
+            commands::computer_start_session,
+            commands::computer_activate_target,
+            commands::computer_stop_session,
+            commands::computer_preview,
+            commands::active_execution_tasks,
+            commands::cancel_execution_task,
+            commands::monitor_snapshot,
+            commands::session_detail,
             commands::server_status,
             commands::connection_status,
             commands::start_connection,
@@ -217,6 +253,9 @@ pub fn run() {
             commands::repair_browser_runtime,
             commands::reset_browser_data,
             commands::remove_browser_runtime,
+            commands::app_version,
+            commands::check_for_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("build tauri app")
@@ -244,6 +283,7 @@ pub fn run() {
                 // Gracefully stop both managed child-process trees. Their Job
                 // Objects remain the orphan-safety net if teardown interrupts
                 // either async stop.
+                app_handle.state::<AppState>().mcp_diagnostics.computer.stop();
                 let manager = app_handle.state::<connection::manager::ConnectionManager>();
                 if let Err(e) = tauri::async_runtime::block_on(manager.stop()) {
                     eprintln!("graceful connection stop on exit failed: {}", e.message);

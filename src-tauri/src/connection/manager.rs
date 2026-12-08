@@ -157,6 +157,7 @@ struct Shared {
     hostname: String,
     local_port: u16,
     emitter: StatusEmitter,
+    pause: lc_core::pause::PauseFlag,
     /// Serializes start/stop/retry/reset so only one operation runs at a time.
     op_lock: Mutex<()>,
     inner: Mutex<Inner>,
@@ -178,7 +179,12 @@ struct Inner {
 
 impl Shared {
     fn emit(&self, status: &ConnectionStatus) {
-        (self.emitter)(status);
+        (self.emitter)(&self.with_pause(status.clone()));
+    }
+
+    fn with_pause(&self, mut status: ConnectionStatus) -> ConnectionStatus {
+        status.paused = self.pause.is_paused();
+        status
     }
 
     /// Applies `state` only if `gen` is still the current generation.
@@ -264,6 +270,14 @@ impl ConnectionManager {
         hostname: String,
         local_port: u16,
     ) -> Self {
+        Self::with_parts_and_pause(driver, verifier, emitter, secret_store, state_dir, hostname, local_port, lc_core::pause::PauseFlag::default())
+    }
+
+    pub fn with_parts_and_pause(
+        driver: Arc<dyn SidecarDriver>, verifier: Arc<dyn HealthVerifier>, emitter: StatusEmitter,
+        secret_store: CapabilitySecretStore, state_dir: PathBuf, hostname: String,
+        local_port: u16, pause: lc_core::pause::PauseFlag,
+    ) -> Self {
         let status = ConnectionStatus {
             local_port,
             ..Default::default()
@@ -277,6 +291,7 @@ impl ConnectionManager {
                 hostname,
                 local_port,
                 emitter,
+                pause,
                 op_lock: Mutex::new(()),
                 inner: Mutex::new(Inner {
                     status,
@@ -308,7 +323,7 @@ impl ConnectionManager {
         let _op = self.shared.op_lock.lock().await;
         let mut inner = self.shared.inner.lock().await;
         if !matches!(inner.status.state, ConnectionState::Stopped) {
-            return Ok(inner.status.clone());
+            return Ok(self.shared.with_pause(inner.status.clone()));
         }
         inner.generation += 1;
         let gen = inner.generation;
@@ -361,7 +376,7 @@ impl ConnectionManager {
         let mut inner = self.shared.inner.lock().await;
         inner.runner = Some(runner);
         inner.cancel = Some(cancel);
-        Ok(inner.status.clone())
+        Ok(self.shared.with_pause(inner.status.clone()))
     }
 
     /// Stops the current run (if any). Identity files (capability secret and
@@ -371,7 +386,7 @@ impl ConnectionManager {
         let (runner, cancel) = {
             let mut inner = self.shared.inner.lock().await;
             if matches!(inner.status.state, ConnectionState::Stopped) {
-                return Ok(inner.status.clone());
+                return Ok(self.shared.with_pause(inner.status.clone()));
             }
             // Bump generation: the run task may no longer write any state,
             // including a late `Online` after verification succeeds.
@@ -398,7 +413,7 @@ impl ConnectionManager {
             drop(inner);
             self.shared.emit(&snap);
         }
-        Ok(self.shared.inner.lock().await.status.clone())
+        Ok(self.status().await)
     }
 
     /// Stop then start.
@@ -409,7 +424,13 @@ impl ConnectionManager {
 
     /// Current status snapshot.
     pub async fn status(&self) -> ConnectionStatus {
-        self.shared.inner.lock().await.status.clone()
+        self.shared.with_pause(self.shared.inner.lock().await.status.clone())
+    }
+
+    /// Re-publish the authoritative policy after a local pause/resume.
+    pub async fn publish_status(&self) {
+        let status=self.status().await;
+        self.shared.emit(&status);
     }
 
     /// The Tailscale state directory path (for the Settings page).
@@ -692,7 +713,11 @@ async fn run_loop(
     }
 
     // Natural exit (channel closed / fatal error) with our generation still
-    // current: settle transitional states so the UI is never left hanging.
+    // current: settle states that describe a live sidecar so the UI is never
+    // left claiming a tunnel that no longer exists — including Online, where
+    // a dead sidecar means the public endpoint is gone. `NeedsHttpsSetup` is
+    // the deliberate exception: the sidecar exits on its own after that
+    // failure and the state must persist to guide the user.
     let mut inner = shared.inner.lock().await;
     if inner.generation != gen {
         return; // cancelled run: stop() owns the state now
@@ -700,7 +725,8 @@ async fn run_loop(
     let settled = match inner.status.state.clone() {
         ConnectionState::StartingServer
         | ConnectionState::StartingTunnel
-        | ConnectionState::Verifying { .. } => ConnectionState::Error {
+        | ConnectionState::Verifying { .. }
+        | ConnectionState::Online { .. } => ConnectionState::Error {
             code: "SIDECAR_EXITED".into(),
             message: "funnel sidecar exited unexpectedly".into(),
         },
@@ -950,7 +976,8 @@ mod tests {
             fqdn: HOSTNAME.into(),
         })
         .unwrap();
-        drop(tx); // channel closes after the queue drains
+        // tx intentionally kept alive: the sidecar stays up after Online, so
+        // the observed sequence must end at Online (not a post-exit Error).
 
         let h = harness([sess], instant_verifier(true));
         h.mgr.start().await.unwrap();
@@ -1272,6 +1299,128 @@ mod tests {
         );
     }
 
+    /// Regression: once the public endpoint reached Online, an unexpected
+    /// sidecar channel close must not leave the manager falsely reporting
+    /// Online. The channel below has no retained sender, so dropping `tx`
+    /// models the sidecar process/reader terminating on its own after it had
+    /// successfully announced a Funnel listener.
+    #[tokio::test]
+    async fn unexpected_sidecar_exit_after_online_reports_sidecar_exited() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let sess = FakeSession {
+            rx,
+            gate: Arc::new(std::sync::Mutex::new(None)),
+            stop_called,
+        };
+        tx.send(SidecarEvent::FunnelListening {
+            fqdn: HOSTNAME.into(),
+        })
+        .unwrap();
+        drop(tx); // unexpected process/event-stream exit after the queued event
+
+        let h = harness([sess], instant_verifier(true));
+        h.mgr.start().await.unwrap();
+
+        let state = wait_for(
+            &h.mgr,
+            Duration::from_secs(2),
+            |s| matches!(s, ConnectionState::Error { code, .. } if code == "SIDECAR_EXITED"),
+        )
+        .await;
+        assert_eq!(
+            state,
+            ConnectionState::Error {
+                code: "SIDECAR_EXITED".into(),
+                message: "funnel sidecar exited unexpectedly".into(),
+            }
+        );
+        assert!(
+            h.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| matches!(s, ConnectionState::Online { .. })),
+            "regression must prove the run reached Online before the exit"
+        );
+    }
+
+    /// Regression: after an unexpected sidecar exit lands the manager in
+    /// `Error { SIDECAR_EXITED }`, a plain `start()` must NOT silently no-op
+    /// (it only runs from `Stopped`), while the user-facing Retry
+    /// (`stop` + `start`) must spawn a fresh sidecar and reach Online again.
+    #[tokio::test]
+    async fn retry_recovers_from_sidecar_exited_error() {
+        // Session 1 built like `unexpected_sidecar_exit...` above: an empty
+        // gate means nothing retains the sender, so dropping `tx1` really
+        // closes the event stream (the sidecar dies after reaching Online).
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        let sess1 = FakeSession {
+            rx: rx1,
+            gate: Arc::new(std::sync::Mutex::new(None)),
+            stop_called: Arc::new(AtomicBool::new(false)),
+        };
+        tx1.send(SidecarEvent::FunnelListening {
+            fqdn: HOSTNAME.into(),
+        })
+        .unwrap();
+        drop(tx1); // unexpected exit after the queued event
+        let (sess2, tx2, _) = fake_session();
+        tx2.send(SidecarEvent::FunnelListening {
+            fqdn: HOSTNAME.into(),
+        })
+        .unwrap();
+
+        let h = harness([sess1, sess2], instant_verifier(true));
+        h.mgr.start().await.unwrap();
+        wait_for(
+            &h.mgr,
+            Duration::from_secs(2),
+            |s| matches!(s, ConnectionState::Error { code, .. } if code == "SIDECAR_EXITED"),
+        )
+        .await;
+
+        // Plain start() from the error state is a status echo, not a recovery.
+        let echoed = h.mgr.start().await.unwrap();
+        assert!(
+            matches!(echoed.state, ConnectionState::Error { code, .. } if code == "SIDECAR_EXITED"),
+            "start() from SIDECAR_EXITED must not pretend to start"
+        );
+        assert_eq!(h.driver.spawn_count(), 1);
+
+        // Retry (stop + start) spawns the second session and reaches Online.
+        h.mgr.retry().await.unwrap();
+        let online = wait_for(&h.mgr, Duration::from_secs(2), |s| {
+            matches!(s, ConnectionState::Online { .. })
+        })
+        .await;
+        assert_eq!(
+            online,
+            ConnectionState::Online {
+                fqdn: HOSTNAME.into(),
+                endpoint: endpoint(HOSTNAME, &h.initial_capability),
+            }
+        );
+        assert_eq!(
+            h.driver.spawn_count(),
+            2,
+            "retry must spawn a fresh sidecar"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_and_emitter_share_authoritative_pause_flag() {
+        let h = harness([], instant_verifier(true));
+        let pause=h.mgr.shared.pause.clone();
+        assert!(!h.mgr.status().await.paused);
+        pause.set(true);
+        assert!(h.mgr.status().await.paused);
+        // Stop on an already stopped manager also returns the current policy.
+        assert!(h.mgr.stop().await.unwrap().paused);
+        pause.set(false);
+        assert!(!h.mgr.status().await.paused);
+    }
+
     #[tokio::test]
     async fn double_start_returns_same_status_without_duplicate_spawn() {
         let (sess, tx, _) = fake_session();
@@ -1310,7 +1459,7 @@ mod tests {
             fqdn: HOSTNAME.into(),
         })
         .unwrap();
-        drop(tx2);
+        // tx2 intentionally kept alive: the restarted sidecar stays up.
 
         let h = harness([sess1, sess2], instant_verifier(true));
         h.mgr.start().await.unwrap();
@@ -1387,7 +1536,7 @@ mod tests {
             fqdn: HOSTNAME.into(),
         })
         .unwrap();
-        drop(tx2);
+        // tx2 intentionally kept alive: the restarted sidecar stays up.
 
         let h = harness([sess1, sess2], instant_verifier(true));
         let marker_path = h.state_dir.join("tailscaled.state");

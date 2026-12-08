@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { Check, Copy } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import {
@@ -16,15 +17,22 @@ interface Props {
 
 export function CopyButton({ value, label = "Copy" }: Props) {
   const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; window.clearTimeout(timer.current); };
+  }, []);
 
   async function copy() {
     try {
       await navigator.clipboard.writeText(value);
+      if (!mounted.current) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Clipboard denial is surfaced by the caller when it matters; a copy
-      // affordance failing silently on a read-only row is acceptable.
+      if (mounted.current) toast.error("Could not copy to clipboard. Try selecting and copying the text manually.");
     }
   }
 
@@ -43,7 +51,7 @@ export function CopyButton({ value, label = "Copy" }: Props) {
             {copied ? <Check aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}
           </button>
         </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
+        <TooltipContent>{copied ? "Copied" : label}</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

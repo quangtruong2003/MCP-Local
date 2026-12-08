@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type { ThemePreference } from "@/lib/types";
 
@@ -19,37 +19,30 @@ export function ThemeProvider({ initialTheme, onThemeChange, children }: {
   onThemeChange: (t: ThemePreference) => void;
   children: ReactNode;
 }) {
-  const [theme, setThemeState] = useState<ThemePreference>(initialTheme);
-  // Settings load asynchronously: App mounts the provider with "system" and
-  // later learns the persisted preference. Re-seed on that transition unless
-  // the user already picked a theme in this session (their pick round-trips
-  // through settings, so an equal value is a no-op).
-  const seededInitial = useRef(initialTheme);
-  useEffect(() => {
-    if (initialTheme !== seededInitial.current) {
-      seededInitial.current = initialTheme;
-      setThemeState(initialTheme);
-    }
-  }, [initialTheme]);
+  // The saved setting is authoritative. A failed save cannot leave an
+  // optimistic theme selected indefinitely; successful changes repaint once.
+  const theme=initialTheme;
+  const [systemDark, setSystemDark] = useState(systemPrefersDark);
 
-  // Apply/remove the class and track OS changes while in System mode.
+  // Keep React consumers (including toasts) in sync with the OS preference.
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => {
-      const dark = theme === "dark" || (theme === "system" && media.matches);
-      document.documentElement.classList.toggle("dark", dark);
-    };
-    apply();
-    media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
-  }, [theme]);
+    const update = () => setSystemDark(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const resolvedTheme = theme === "dark" || (theme === "system" && systemDark) ? "dark" : "light";
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
+  }, [resolvedTheme]);
 
   const value = useMemo<ThemeContextValue>(() => ({
     theme,
-    resolvedTheme: theme === "dark" || (theme === "system" && systemPrefersDark()) ? "dark" : "light",
-    setTheme: (next) => { setThemeState(next); onThemeChange(next); },
+    resolvedTheme,
+    setTheme: (next) => { onThemeChange(next); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [theme, onThemeChange]);
+  }), [theme, resolvedTheme, onThemeChange]);
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }

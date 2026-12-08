@@ -130,6 +130,32 @@ async fn first_probe_with_background_resolution(
     }
 }
 
+/// A passive, single-attempt public health measurement. Unlike startup
+/// verification this never retries, changes state, or follows redirects.
+/// It uses the manager's already verified capability URL only.
+pub async fn monitor_public_health(fqdn: &str, endpoint: &str) -> (crate::usage::monitor::ProbeOutcome, u64) {
+    use crate::usage::monitor::ProbeOutcome as P;
+    let started=Instant::now();
+    let result=async {
+        let parsed=url::Url::parse(endpoint).map_err(|_|P::InvalidEndpoint)?;
+        if parsed.scheme()!="https" || parsed.host_str()!=Some(fqdn) || parsed.port().is_some()
+            || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(P::InvalidEndpoint);
+        }
+        let mut parts=parsed.path_segments().ok_or(P::InvalidEndpoint)?;
+        let capability=parts.next().ok_or(P::InvalidEndpoint)?;
+        if capability.is_empty() || !capability.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+            || parts.next()!=Some("mcp") || parts.next().is_some() {return Err(P::InvalidEndpoint);}
+        let url=health_url(fqdn,capability).map_err(|_|P::InvalidEndpoint)?;
+        let client=reqwest::Client::builder().timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|P::Network)?;
+        let response=client.get(url).send().await.map_err(|e|if e.is_timeout(){P::Timeout}else{P::Network})?;
+        if response.status()!=reqwest::StatusCode::NO_CONTENT {return Err(P::HttpError);}
+        if response.headers().get(HEALTH_MARKER_HEADER)!=Some(&reqwest::header::HeaderValue::from_static("ok")) {return Err(P::InvalidMarker);}
+        Ok(P::Ok)
+    }.await;
+    (result.unwrap_or_else(|p|p),started.elapsed().as_millis() as u64)
+}
+
 /// Maps a reqwest failure to a token-free error kind string. Never embeds the
 /// raw reqwest message, which references the full URL including the capability.
 fn classify_request(e: reqwest::Error) -> HealthError {

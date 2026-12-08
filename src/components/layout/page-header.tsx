@@ -8,12 +8,10 @@ interface Props {
 
 export function PageHeader({ title, subtitle, actions }: Props) {
   return (
-    <header className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b bg-background/80 px-6 py-4 backdrop-blur lg:px-8">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        <p className="mt-0.5 text-[13px] text-muted-foreground">{subtitle}</p>
-      </div>
-      {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
-    </header>
+    <div className="mb-4 space-y-1">
+      <h1 className="text-xl font-semibold tracking-tight sm:text-[22px]">{title}</h1>
+      <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">{subtitle}</p>
+      {actions ? <div className="mt-2 flex items-center gap-2">{actions}</div> : null}
+    </div>
   );
 }

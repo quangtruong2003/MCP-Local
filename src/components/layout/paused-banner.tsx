@@ -5,7 +5,7 @@ export function PausedBanner({ paused }: { paused: boolean }) {
   return (
     <div role="status" className="flex items-center gap-2 border-b bg-warning/15 px-6 py-2 text-[13px] text-warning">
       <PauseCircle aria-hidden="true" className="size-4" />
-      <span>MCP access is paused. Connection may be online, but file tools are blocked.</span>
+      <span>MCP access is paused. New tool calls are blocked; calls already running may finish.</span>
     </div>
   );
 }

@@ -50,8 +50,12 @@ fn fake_sidecar_exe() -> PathBuf {
     }
     // `env!` would fail to compile when the variable is unset (plain
     // `cargo test` outside CI); fall back to the workspace-local default.
+    // The profile must match the running test binary: a release test run
+    // must not trigger a full debug dependency rebuild just to produce the
+    // fixture.
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
     PathBuf::from(option_env!("CARGO_TARGET_DIR").unwrap_or("target"))
-        .join("debug")
+        .join(profile)
         .join("examples")
         .join(name)
 }
@@ -59,16 +63,21 @@ fn fake_sidecar_exe() -> PathBuf {
 /// Builds the fake fixture before each scenario. `cargo test` does not
 /// rebuild examples automatically, and a stale fixture would silently
 /// exercise outdated behavior — so always invoke the (fast, incremental)
-/// build.
+/// build. The example is built in the same profile as the running test
+/// binary so a release test run reuses the warm release artifacts instead
+/// of rebuilding the whole dependency tree in debug.
 fn ensure_fake_built() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .arg("build")
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.arg("build")
         .arg("--example")
         .arg("fake_sidecar")
-        .current_dir(&manifest)
-        .status()
-        .expect("failed to run cargo build --example fake_sidecar");
+        .current_dir(&manifest);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let status = cmd.status().expect("failed to run cargo build --example fake_sidecar");
     assert!(status.success(), "building fake_sidecar example failed");
     let exe = fake_sidecar_exe();
     assert!(

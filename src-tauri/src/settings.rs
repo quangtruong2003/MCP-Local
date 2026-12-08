@@ -258,24 +258,55 @@ impl AgentSettingsController {
         }
     }
 
-    /// Desktop/UI full-settings persistence shares the same lock as MCP Agent
-    /// patches so concurrent updates cannot overwrite each other's fields.
-    pub fn save_full(&self, settings: &AppSettings) -> Result<(), CoreError> {
+    /// Readers cannot observe a mutation between persistence and audit/rollback.
+    pub fn read(&self) -> Result<AppSettings, CoreError> {
         let _guard = self
             .update_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        save_app_settings(&self.dir, settings).map_err(|e| {
-            CoreError::new(
-                ErrorCode::IoError,
-                format!("failed to save app settings: {e}"),
-            )
-        })?;
-        self.policy.apply(settings);
-        Ok(())
+        load_app_settings(&self.dir).map_err(|e| CoreError::new(ErrorCode::IoError, e))
+    }
+
+    /// Merge under the same lock as MCP privacy updates. A precommit hook
+    /// can validate/apply OS-side preferences before persistence.
+    pub fn patch_desktop(
+        &self,
+        patch: DesktopSettingsPatch,
+        mut before_save: impl FnMut(&AppSettings, &AppSettings) -> Result<(), CoreError>,
+    ) -> Result<AppSettings, CoreError> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous =
+            load_app_settings(&self.dir).map_err(|e| CoreError::new(ErrorCode::IoError, e))?;
+        let mut current = previous.clone();
+        patch.apply(&mut current);
+        current.normalize();
+        before_save(&previous, &current)?;
+        if current != previous {
+            if let Err(error) = save_app_settings(&self.dir, &current) {
+                if before_save(&current, &previous).is_err() {
+                    eprintln!("Settings side-effect rollback failed");
+                }
+                return Err(CoreError::new(ErrorCode::IoError, error));
+            }
+        }
+        self.policy.apply(&current);
+        Ok(current)
     }
 
     pub fn update(&self, patch: AgentSettingsPatch) -> Result<AgentSettingsChange, CoreError> {
+        self.update_audited(patch, |_| Ok(()))
+    }
+
+    /// Hold the settings lock until audit and rollback finish. The live
+    /// policy is published only after the durable mutation and audit succeed.
+    pub fn update_audited(
+        &self,
+        patch: AgentSettingsPatch,
+        audit: impl FnOnce(&AgentSettingsChange) -> Result<(), CoreError>,
+    ) -> Result<AgentSettingsChange, CoreError> {
         let _guard = self
             .update_lock
             .lock()
@@ -345,31 +376,91 @@ impl AgentSettingsController {
                     format!("failed to save app settings: {e}"),
                 )
             })?;
-            self.policy.apply(&current);
         }
-
-        Ok(AgentSettingsChange {
+        let change = AgentSettingsChange {
             previous,
             current,
             changed_fields,
-        })
+        };
+        if let Err(error) = audit(&change) {
+            if !change.changed_fields.is_empty() {
+                if let Err(rollback) = save_app_settings(&self.dir, &change.previous) {
+                    // The mutation can only reduce capture privileges. Keep
+                    // the restrictive persisted policy if rollback fails.
+                    self.policy.apply(&change.current);
+                    return Err(CoreError::new(
+                        ErrorCode::IoError,
+                        format!("settings audit and rollback failed: {rollback}"),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        self.policy.apply(&change.current);
+        Ok(change)
     }
+}
 
-    /// Best-effort transactional rollback used when fail-closed MCP auditing
-    /// fails after a settings mutation was persisted.
-    pub fn restore(&self, settings: &AppSettings) -> Result<(), CoreError> {
-        let _guard = self
-            .update_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        save_app_settings(&self.dir, settings).map_err(|e| {
-            CoreError::new(
-                ErrorCode::IoError,
-                format!("failed to restore app settings: {e}"),
-            )
-        })?;
-        self.policy.apply(settings);
-        Ok(())
+/// Desktop changes contain only explicitly edited fields. Missing fields are
+/// never restored from a stale UI snapshot.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSettingsPatch {
+    pub start_on_launch: Option<bool>,
+    pub tailscale_hostname: Option<String>,
+    pub onboarding_complete: Option<bool>,
+    pub theme: Option<String>,
+    pub launch_on_startup: Option<bool>,
+    pub close_to_tray: Option<bool>,
+    pub start_minimized_to_tray: Option<bool>,
+    pub unrestricted_access: Option<bool>,
+    pub agent_mode: Option<AgentMode>,
+    pub screen_capture_enabled: Option<bool>,
+    pub capture_scope: Option<CaptureScope>,
+    pub visual_verification: Option<bool>,
+    pub browser_automation_enabled: Option<bool>,
+}
+impl DesktopSettingsPatch {
+    fn apply(self, settings: &mut AppSettings) {
+        if let Some(value) = self.start_on_launch {
+            settings.start_on_launch = value;
+        }
+        if let Some(value) = self.tailscale_hostname {
+            settings.tailscale_hostname = value;
+        }
+        if let Some(value) = self.onboarding_complete {
+            settings.onboarding_complete = value;
+        }
+        if let Some(value) = self.theme {
+            settings.theme = value;
+        }
+        if let Some(value) = self.launch_on_startup {
+            settings.launch_on_startup = value;
+        }
+        if let Some(value) = self.close_to_tray {
+            settings.close_to_tray = value;
+        }
+        if let Some(value) = self.start_minimized_to_tray {
+            settings.start_minimized_to_tray = value;
+        }
+        if let Some(value) = self.unrestricted_access {
+            settings.unrestricted_access = value;
+        }
+        if let Some(value) = self.agent_mode {
+            settings.agent_mode = value;
+        }
+        if let Some(value) = self.screen_capture_enabled {
+            settings.screen_capture_enabled = value;
+        }
+        if let Some(value) = self.capture_scope {
+            settings.capture_scope = value;
+        }
+        if let Some(value) = self.visual_verification {
+            settings.visual_verification = value;
+        }
+        if let Some(value) = self.browser_automation_enabled {
+            settings.browser_automation_enabled = value;
+        }
     }
 }
 
@@ -546,6 +637,145 @@ pub fn save_app_settings(dir: &Path, settings: &AppSettings) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_patch_preserves_live_privacy_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = AppSettings {
+            screen_capture_enabled: true,
+            ..AppSettings::default()
+        };
+        save_app_settings(dir.path(), &original).unwrap();
+        let policy = Arc::new(AgentPolicyState::from_settings(&original));
+        let controller = AgentSettingsController::new(dir.path().to_path_buf(), policy.clone());
+        controller
+            .update(AgentSettingsPatch {
+                screen_capture_enabled: Some(false),
+                capture_scope: Some(CaptureScope::WindowsOnly),
+                ..Default::default()
+            })
+            .unwrap();
+        let saved = controller
+            .patch_desktop(
+                DesktopSettingsPatch {
+                    theme: Some("dark".into()),
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(saved.theme, "dark");
+        assert!(!saved.screen_capture_enabled);
+        assert_eq!(saved.capture_scope, CaptureScope::WindowsOnly);
+        assert!(!policy.snapshot().screen_capture_enabled);
+        assert_eq!(load_app_settings(dir.path()).unwrap(), saved);
+    }
+
+    #[test]
+    fn failed_precommit_does_not_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = AppSettings::default();
+        save_app_settings(dir.path(), &original).unwrap();
+        let policy = Arc::new(AgentPolicyState::from_settings(&original));
+        let controller = AgentSettingsController::new(dir.path().to_path_buf(), policy);
+        assert!(controller
+            .patch_desktop(
+                DesktopSettingsPatch {
+                    launch_on_startup: Some(true),
+                    ..Default::default()
+                },
+                |_, _| Err(CoreError::new(ErrorCode::IoError, "test failure"))
+            )
+            .is_err());
+        assert_eq!(load_app_settings(dir.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn concurrent_desktop_patch_waits_for_agent_audit_rollback() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let original = AppSettings {
+            screen_capture_enabled: true,
+            ..AppSettings::default()
+        };
+        save_app_settings(dir.path(), &original).unwrap();
+        let policy = Arc::new(AgentPolicyState::from_settings(&original));
+        let controller = Arc::new(AgentSettingsController::new(
+            dir.path().to_path_buf(),
+            policy,
+        ));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let agent = controller.clone();
+        let task = std::thread::spawn(move || {
+            agent.update_audited(
+                AgentSettingsPatch {
+                    screen_capture_enabled: Some(false),
+                    ..Default::default()
+                },
+                |_| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err(CoreError::new(ErrorCode::IoError, "audit failure"))
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let desktop = controller.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let save = std::thread::spawn(move || {
+            let result = desktop.patch_desktop(
+                DesktopSettingsPatch {
+                    theme: Some("dark".into()),
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            );
+            done_tx.send(result).unwrap();
+        });
+        let blocked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err();
+        release_tx.send(()).unwrap();
+        assert!(task.join().unwrap().is_err());
+        assert!(blocked, "desktop change completed during audit");
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        save.join().unwrap();
+        assert_eq!(result.theme, "dark");
+        assert!(result.screen_capture_enabled);
+        assert_eq!(controller.read().unwrap(), result);
+    }
+
+    #[test]
+    fn failed_agent_audit_rolls_back_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = AppSettings {
+            screen_capture_enabled: true,
+            ..AppSettings::default()
+        };
+        save_app_settings(dir.path(), &original).unwrap();
+        let policy = Arc::new(AgentPolicyState::from_settings(&original));
+        let controller = AgentSettingsController::new(dir.path().to_path_buf(), policy.clone());
+        assert!(controller
+            .update_audited(
+                AgentSettingsPatch {
+                    screen_capture_enabled: Some(false),
+                    ..Default::default()
+                },
+                |_| {
+                    assert!(policy.snapshot().screen_capture_enabled);
+                    Err(CoreError::new(ErrorCode::IoError, "audit failure"))
+                }
+            )
+            .is_err());
+        assert_eq!(load_app_settings(dir.path()).unwrap(), original);
+        assert!(policy.snapshot().screen_capture_enabled);
+    }
 
     #[test]
     fn missing_file_yields_safe_defaults() {

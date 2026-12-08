@@ -33,27 +33,74 @@ fn row_to_ws(row: &rusqlite::Row) -> rusqlite::Result<Workspace> {
     })
 }
 
+/// Built-in permission presets. Only the desktop administration surface
+/// exposes these; no MCP tool can grant itself access.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProfile {
+    Disabled,
+    ReadOnly,
+    Editor,
+    Developer,
+    #[serde(rename = "full_powershell")]
+    FullPowerShell,
+}
+impl PermissionProfile {
+    fn permissions(self) -> (bool, bool, bool, ExecutionMode) {
+        match self {
+            Self::Disabled => (false, false, false, ExecutionMode::ApprovedCommands),
+            Self::ReadOnly => (true, false, false, ExecutionMode::ApprovedCommands),
+            Self::Editor => (true, true, false, ExecutionMode::ApprovedCommands),
+            Self::Developer => (true, true, true, ExecutionMode::ApprovedCommands),
+            Self::FullPowerShell => (true, true, true, ExecutionMode::FullPowerShell),
+        }
+    }
+}
+
 /// Inserts a workspace (read-only by default) plus its permanent session grant.
 pub fn insert_workspace(
     db: &Database,
     name: &str,
     root_path: &str,
 ) -> Result<Workspace, CoreError> {
+    insert_with_profile(db, name, root_path, PermissionProfile::ReadOnly)
+}
+
+/// Both rows are committed together; a failed grant never leaves a partially
+/// registered workspace behind.
+pub fn insert_with_profile(
+    db: &Database,
+    name: &str,
+    root_path: &str,
+    profile: PermissionProfile,
+) -> Result<Workspace, CoreError> {
     let id = uuid::Uuid::new_v4().to_string();
     let ts = now_iso();
-    db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO workspaces (id, name, root_path, can_read, can_write, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 1, 0, ?4, ?4)",
-            rusqlite::params![id, name, root_path, ts],
-        )?;
-        c.execute(
-            "INSERT INTO session_grants (id, workspace_id, granted_at, expires_at, reason)
-             VALUES (?1, ?2, ?3, NULL, 'user added via UI')",
-            rusqlite::params![uuid::Uuid::new_v4().to_string(), id, ts],
-        )
-    })?;
-    get_workspace(db, &id)
+    let (read, write, execute, mode) = profile.permissions();
+    db.with_conn(|c|{
+        let tx=c.unchecked_transaction()?;
+        tx.execute("INSERT INTO workspaces (id,name,root_path,can_read,can_write,can_execute,execution_mode,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+          rusqlite::params![id,name,root_path,read,write,execute,mode.as_str(),ts])?;
+        tx.execute("INSERT INTO session_grants (id,workspace_id,granted_at,expires_at,reason) VALUES (?1,?2,?3,NULL,'user added via UI')",
+          rusqlite::params![uuid::Uuid::new_v4().to_string(),id,ts])?;
+        let ws=tx.query_row("SELECT * FROM workspaces WHERE id=?1",[&id],row_to_ws)?;
+        tx.commit()?;
+        Ok(ws)
+    })
+}
+
+/// A single SQL update applies the full profile, avoiding intermediate grants.
+pub fn apply_profile(db: &Database, id: &str, profile: PermissionProfile) -> Result<(), CoreError> {
+    let (read, write, execute, mode) = profile.permissions();
+    let n=db.with_conn(|c|c.execute("UPDATE workspaces SET can_read=?1,can_write=?2,can_execute=?3,execution_mode=?4,updated_at=?5 WHERE id=?6",
+      rusqlite::params![read,write,execute,mode.as_str(),now_iso(),id]))?;
+    if n == 0 {
+        return Err(CoreError::new(
+            ErrorCode::WorkspaceNotFound,
+            format!("workspace {id} not found"),
+        ));
+    }
+    Ok(())
 }
 
 /// Fetches one workspace by id, or `WORKSPACE_NOT_FOUND`. Any other database
@@ -176,6 +223,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("test.db")).unwrap();
         (db, dir)
+    }
+
+    #[test]
+    fn profiles_apply_all_permissions_and_reset_execution_mode() {
+        let (db, _dir) = setup();
+        let ws = insert_with_profile(&db, "A", r"C:\profile", PermissionProfile::FullPowerShell)
+            .unwrap();
+        assert!(ws.can_read && ws.can_write && ws.can_execute);
+        for profile in [
+            PermissionProfile::Disabled,
+            PermissionProfile::ReadOnly,
+            PermissionProfile::Editor,
+            PermissionProfile::Developer,
+        ] {
+            apply_profile(&db, &ws.id, profile).unwrap();
+            let current = get_workspace(&db, &ws.id).unwrap();
+            assert_eq!(
+                (
+                    current.can_read,
+                    current.can_write,
+                    current.can_execute,
+                    current.execution_mode
+                ),
+                profile.permissions()
+            );
+        }
+        assert_eq!(
+            apply_profile(&db, "missing", PermissionProfile::Disabled)
+                .unwrap_err()
+                .code,
+            ErrorCode::WorkspaceNotFound
+        );
+    }
+
+    #[test]
+    fn failed_session_grant_rolls_back_workspace_insert() {
+        let (db, _dir) = setup();
+        db.with_conn(|c|c.execute_batch("CREATE TRIGGER reject_grant BEFORE INSERT ON session_grants BEGIN SELECT RAISE(ABORT,'test'); END;")).unwrap();
+        assert!(
+            insert_with_profile(&db, "A", r"C:\rollback", PermissionProfile::Developer).is_err()
+        );
+        assert!(list_workspaces(&db).unwrap().is_empty());
     }
 
     #[test]

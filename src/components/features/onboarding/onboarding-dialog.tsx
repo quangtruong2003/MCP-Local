@@ -24,7 +24,7 @@ import type { ConnectionStatus, Workspace } from "@/lib/types";
 
 /**
  * Guided first-run onboarding:
- * Welcome -> Add workspace -> Review full access -> Start connection,
+ * Welcome -> Add workspace -> Review permissions -> Start connection,
  * then live connection states take over: NeedsLogin ->
  * NeedsFunnelPermission/HttpsSetup -> Verifying -> Online (Copy endpoint +
  * Finish).
@@ -186,7 +186,7 @@ export default function OnboardingFlow({
 
             {step === "review-permissions" ? (
               <div className="flex flex-col gap-3 text-sm">
-                <p className="text-muted-foreground">Every new folder starts with full access:</p>
+                <p className="text-muted-foreground">New folders start with Read only. Existing permissions are unchanged:</p>
                 <ul className="flex flex-col gap-2">
                   <li className="flex items-start gap-2">
                     <ShieldCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
@@ -200,19 +200,18 @@ export default function OnboardingFlow({
                   <li className="flex items-start gap-2">
                     <ShieldCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
                     <div>
-                      <strong>Write — on</strong>
+                      <strong>Write — off</strong>
                       <p className="text-muted-foreground">
-                        ChatGPT can create files and apply patches.
+                        Enable Editor or a higher profile in Workspaces if editing is needed.
                       </p>
                     </div>
                   </li>
                   <li className="flex items-start gap-2">
                     <AlertTriangle aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
                     <div>
-                      <strong>Execute — on (Full PowerShell)</strong>
+                      <strong>Execute — off</strong>
                       <p className="text-muted-foreground">
-                        Scripts run with your Windows account permissions. Toggle anything off on
-                        the Workspaces page.
+                        Choose Developer or Full PowerShell in Workspaces only when command execution is needed. Programs are not sandboxed.
                       </p>
                     </div>
                   </li>
@@ -460,6 +459,11 @@ function LiveStage({ connection, starting, onRetry, onFinish, reportError }: Liv
         url={state.endpoint}
         label="Public MCP endpoint (secret capability URL)"
         hint="Anyone who has this URL can call this MCP connection — share it only with your own ChatGPT."
+        onOpen={() => {
+          void api
+            .openExternalUrl(state.endpoint)
+            .catch((err: unknown) => reportError(parseErrorMessage(err)));
+        }}
       />
       <DialogFooter>
         <Button onClick={() => void onFinish()}>Finish</Button>

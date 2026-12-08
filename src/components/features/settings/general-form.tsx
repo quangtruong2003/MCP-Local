@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { AppSettings } from "@/lib/types";
@@ -6,7 +6,7 @@ import type { AppSettings } from "@/lib/types";
 interface Props {
   settings: AppSettings | null;
   /** Persists via api.updateAppSettings; throws propagate for rollback. */
-  onSaveSettings: (next: AppSettings) => Promise<void>;
+  onSaveSettings: (next: Partial<Omit<AppSettings,"version">>) => Promise<void>;
   reportError: (message: string) => void;
 }
 
@@ -52,54 +52,29 @@ const ROWS: ReadonlyArray<{
 ];
 
 export function GeneralForm({ settings, onSaveSettings, reportError }: Props) {
-  const [flags, setFlags] = useState<Flags>({
-    start_on_launch: false,
-    launch_on_startup: false,
-    close_to_tray: true,
-    start_minimized_to_tray: false,
-  });
-
-  // Re-seed local toggles whenever App loads/replaces settings.
-  useEffect(() => {
-    if (!settings) return;
-    setFlags({
-      start_on_launch: settings.start_on_launch,
-      launch_on_startup: settings.launch_on_startup,
-      close_to_tray: settings.close_to_tray,
-      start_minimized_to_tray: settings.start_minimized_to_tray,
-    });
-  }, [settings]);
-
-  async function toggle(key: keyof Flags) {
-    if (!settings) return;
-    const previous = flags[key];
-    const next = !previous;
-    setFlags((current) => ({ ...current, [key]: next }));
-    try {
-      await onSaveSettings({ ...settings, [key]: next });
-    } catch (err) {
-      reportError(
-        typeof err === "object" && err !== null && "message" in err
-          ? String((err as { message: unknown }).message)
-          : String(err),
-      );
-      setFlags((current) => ({ ...current, [key]: previous })); // roll back
-    }
+  const [saving,setSaving]=useState(false);
+  const busy=useRef(false);
+  async function toggle(key:keyof Flags,next:boolean){
+    if(!settings||busy.current)return;
+    busy.current=true;setSaving(true);
+    try{await onSaveSettings({[key]:next});}
+    catch(err){reportError(typeof err==="object"&&err!==null&&"message" in err?String(err.message):String(err));}
+    finally{busy.current=false;setSaving(false);}
   }
 
   return (
-    <div role="group" aria-label="General behavior" className="flex flex-col gap-4">
+    <div role="group" aria-label="General behavior" className="flex flex-col divide-y">
       {ROWS.map((row) => (
-        <div key={row.key} className="flex items-center justify-between gap-4">
-          <Label htmlFor={row.id} className="flex-col items-start gap-0.5 font-normal">
+        <div key={row.key} className="flex min-h-14 items-center justify-between gap-4 py-2 first:pt-0 last:pb-0">
+          <Label htmlFor={row.id} className="min-w-0 flex-col items-start gap-0.5 font-normal">
             <span className="text-sm font-medium">{row.label}</span>
             <span className="text-[13px] text-muted-foreground">{row.description}</span>
           </Label>
           <Switch
             id={row.id}
-            checked={flags[row.key]}
-            disabled={!settings}
-            onCheckedChange={() => void toggle(row.key)}
+            checked={settings?.[row.key]??(row.key==="close_to_tray")}
+            disabled={!settings||saving}
+            onCheckedChange={next => void toggle(row.key,next)}
           />
         </div>
       ))}

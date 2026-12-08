@@ -1,4 +1,6 @@
-import { AlertTriangle, Loader2, Trash2 } from "lucide-react";
+import { AlertTriangle, Loader2, Trash2, FolderOpen } from "lucide-react";
+import { profileLabel } from "@/lib/permission-profiles";
+import { CopyButton } from "@/components/shared/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -31,6 +33,7 @@ interface Props {
   onToggleExecute: (ws: Workspace) => void;
   onChangeMode: (ws: Workspace, mode: ExecutionMode) => void;
   onRemove: (ws: Workspace) => void;
+  onProfile: (ws: Workspace) => void;
 }
 
 function PermissionRow({
@@ -49,8 +52,8 @@ function PermissionRow({
   onToggle: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-4">
-      <Label htmlFor={id} className="flex-col items-start gap-0.5 font-normal">
+    <div className="flex min-h-10 items-center justify-between gap-4 py-1">
+      <Label htmlFor={id} className="min-w-0 flex-col items-start gap-0.5 font-normal">
         <span className="text-sm font-medium">{label}</span>
         <span className="text-[13px] text-muted-foreground">{description}</span>
       </Label>
@@ -67,6 +70,7 @@ export function WorkspaceCard({
   onToggleExecute,
   onChangeMode,
   onRemove,
+  onProfile,
 }: Props) {
   return (
     // Ref wrapper: vendored Card is a plain function component (React 18),
@@ -75,20 +79,24 @@ export function WorkspaceCard({
       ref={registerRef}
       tabIndex={-1}
       aria-busy={busy}
-      className="rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="min-w-0 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-    <Card className="flex flex-col gap-4 p-5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-sm font-semibold">{ws.name}</div>
-          <code className="block truncate text-xs text-muted-foreground" title={ws.root_path}>
+    <Card className="flex flex-col gap-3 p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 text-sm font-semibold"><FolderOpen aria-hidden="true" className="size-4 shrink-0 text-primary"/><span className="min-w-0 break-words">{ws.name}</span></div>
+          <code className="mt-0.5 block truncate text-xs text-muted-foreground" title={ws.root_path}>
             {ws.root_path}
           </code>
         </div>
-        {busy ? <Loader2 aria-hidden="true" className="size-4 animate-spin text-muted-foreground" /> : null}
+        <div className="flex shrink-0 items-center gap-1">
+          {busy ? <Loader2 aria-hidden="true" className="size-4 animate-spin text-muted-foreground" /> : null}
+          <CopyButton value={ws.root_path} label="Copy path" />
+        </div>
       </div>
 
-      <div role="group" aria-label={`Permissions for ${ws.name}`} className="flex flex-col gap-3 rounded-md border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2"><span className="text-xs text-muted-foreground">Permission profile: <strong className="text-foreground">{profileLabel(ws)}</strong></span><Button size="sm" variant="outline" disabled={busy} onClick={()=>onProfile(ws)} aria-label={`Change profile for ${ws.name}`}>Change profile</Button></div>
+      <div role="group" aria-label={`Permissions for ${ws.name}`} className="flex flex-col divide-y rounded-md border px-3 py-1">
         <PermissionRow
           id={`ws-read-${ws.id}`}
           label="Read"
@@ -108,7 +116,7 @@ export function WorkspaceCard({
         <PermissionRow
           id={`ws-exec-${ws.id}`}
           label="Execute"
-          description="Run approved programs inside this folder"
+          description="Run programs starting in this folder (not sandboxed)"
           checked={ws.can_execute}
           disabled={busy}
           onToggle={() => onToggleExecute(ws)}
@@ -116,7 +124,7 @@ export function WorkspaceCard({
       </div>
 
       {ws.can_execute ? (
-        <div className="flex flex-col gap-2">
+        <div className="content-enter flex flex-col gap-2">
           <ExecutionModePicker value={ws.execution_mode} disabled={busy} onChange={(mode) => onChangeMode(ws, mode)} />
           {ws.execution_mode === "approved_commands" ? (
             <div className="flex flex-wrap items-center gap-1.5" aria-label="Approved executables">

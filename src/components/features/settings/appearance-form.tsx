@@ -17,11 +17,11 @@ export function AppearanceForm() {
   const { theme, resolvedTheme, setTheme } = useTheme();
   return (
     <div className="flex flex-col gap-2">
-      <RadioGroup value={theme} onValueChange={(v) => setTheme(v as ThemePreference)} className="flex gap-3">
+      <RadioGroup value={theme} onValueChange={(v) => setTheme(v as ThemePreference)} className="grid grid-cols-1 gap-2 sm:grid-cols-3 sm:gap-3">
         {OPTIONS.map(({ value, label, icon: Icon }) => (
           <Label
             key={value}
-            className="flex flex-1 cursor-pointer items-center gap-3 rounded-md border p-3 font-normal has-[[data-state=checked]]:border-primary"
+            className="flex flex-1 cursor-pointer items-center gap-3 rounded-md border p-3 font-normal transition-colors hover:bg-muted/60 has-[[data-state=checked]]:border-primary has-[[data-state=checked]]:bg-primary/8"
           >
             <RadioGroupItem value={value} />
             <Icon aria-hidden="true" className="size-4" />

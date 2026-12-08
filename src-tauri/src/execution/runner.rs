@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::tasks::TaskGuard;
 use crate::process_job::JobHandle;
 
 use super::policy::{
@@ -85,6 +86,7 @@ fn run_bounded(
     env: &[(String, String)],
     timeout: Duration,
     max_stream_bytes: usize,
+    task: Option<&TaskGuard<'_>>,
 ) -> Result<ExecutionResult, std::io::Error> {
     cmd.current_dir(cwd);
     cmd.stdin(if stdin_bytes.is_some() {
@@ -105,17 +107,16 @@ fn run_bounded(
     }
     apply_env(&mut cmd, env);
 
+    // Fail before spawn if job creation fails. Do not silently execute
+    // without containment; descendants could keep output pipes open forever.
+    let job = JobHandle::create().map_err(std::io::Error::other)?;
     let mut child = cmd.spawn()?;
-    // Tree-kill is defense in depth; if the job API is unavailable we fall
-    // back to direct-child kill only (same posture as the sidecar).
-    let job = JobHandle::create().ok().and_then(|job| {
-        if job.assign(&child).is_ok() {
-            Some(job)
-        } else {
-            eprintln!("job-object assign unavailable; falling back to direct kill");
-            None
-        }
-    });
+    if let Err(error) = job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other(error));
+    }
+    let mut job = Some(job);
 
     let start = Instant::now();
     let mut stdout_pipe = child.stdout.take().expect("stdout piped above");
@@ -146,23 +147,38 @@ fn run_bounded(
     });
 
     let mut timed_out = false;
+    let mut cancelled = false;
     // wait_timeout-free approach: poll try_wait on a short tick. Bounded by
     // MAX_TIMEOUT_MS, and the tick granularity only affects when we notice
     // exit, not correctness of capture (drain threads keep running either way).
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                drop(job.take());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other(error));
+            }
         }
-        if start.elapsed() >= timeout {
-            timed_out = true;
+        if task.is_some_and(|t| t.cancelled()) || start.elapsed() >= timeout {
+            cancelled = task.is_some_and(|t| t.cancelled());
+            timed_out = !cancelled;
             // Kill-tree first (job close kills descendants), then reap.
-            drop(job);
+            drop(job.take());
             let _ = child.kill();
-            break child.wait()?;
+            break child.wait().map_err(std::io::Error::other)?;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
 
+    if let Some(t) = task {
+        t.finishing();
+    }
+    // The parent may exit normally while descendants still inherit its
+    // pipes. Close the job BEFORE joining the drain threads in every case.
+    drop(job.take());
     let out_sink = out_thread.join().unwrap_or_else(|_| BoundedSink::new(0));
     let err_sink = err_thread.join().unwrap_or_else(|_| BoundedSink::new(0));
 
@@ -171,6 +187,7 @@ fn run_bounded(
         stdout: String::from_utf8_lossy(&out_sink.buf).into_owned(),
         stderr: String::from_utf8_lossy(&err_sink.buf).into_owned(),
         timed_out,
+        cancelled,
         stdout_truncated: out_sink.total > out_sink.buf.len() as u64,
         stderr_truncated: err_sink.total > err_sink.buf.len() as u64,
         duration_ms: start.elapsed().as_millis() as u64,
@@ -202,6 +219,14 @@ pub fn run_command(
     workspace_root: &Path,
     req: RunCommandRequest,
 ) -> Result<ExecutionResult, PolicyError> {
+    run_command_controlled(workspace_root, req, None)
+}
+
+pub fn run_command_controlled(
+    workspace_root: &Path,
+    req: RunCommandRequest,
+    task: Option<&TaskGuard<'_>>,
+) -> Result<ExecutionResult, PolicyError> {
     let program = resolve_program_with(&req.program, req.unrestricted)?;
     let cwd = resolve_cwd(workspace_root, req.cwd.as_deref())?;
     let timeout = Duration::from_millis(resolve_timeout_with(req.timeout_ms, req.unrestricted)?);
@@ -219,7 +244,11 @@ pub fn run_command(
     } else {
         MAX_STREAM_BYTES
     };
-    run_bounded(cmd, None, &cwd, &host_env(), timeout, stream_cap).map_err(|e| {
+    let env = host_env();
+    if task.is_some_and(|t| t.cancelled()) {
+        return Err(PolicyError::cancelled());
+    }
+    run_bounded(cmd, None, &cwd, &env, timeout, stream_cap, task).map_err(|e| {
         // Spawn failures (bad cwd, inaccessible binary) surface as IO_ERROR.
         PolicyError::invalid_argument(format!("failed to run '{}': {e}", exe.display()))
     })
@@ -233,6 +262,14 @@ pub fn run_power_shell(
     workspace_root: &Path,
     req: RunPowerShellRequest,
 ) -> Result<ExecutionResult, PolicyError> {
+    run_power_shell_controlled(workspace_root, req, None)
+}
+
+pub fn run_power_shell_controlled(
+    workspace_root: &Path,
+    req: RunPowerShellRequest,
+    task: Option<&TaskGuard<'_>>,
+) -> Result<ExecutionResult, PolicyError> {
     let cwd = resolve_cwd(workspace_root, req.cwd.as_deref())?;
     let timeout = Duration::from_millis(resolve_timeout_with(req.timeout_ms, req.unrestricted)?);
     let stream_cap = if req.unrestricted {
@@ -245,16 +282,26 @@ pub fn run_power_shell(
     for candidate in POWERSHELL_CANDIDATES {
         let mut cmd = Command::new(candidate);
         cmd.args(POWERSHELL_ARGS);
+        let env = host_env();
+        if task.is_some_and(|t| t.cancelled()) {
+            return Err(PolicyError::cancelled());
+        }
         match run_bounded(
             cmd,
             Some(req.script.clone().into_bytes()),
             &cwd,
-            &host_env(),
+            &env,
             timeout,
             stream_cap,
+            task,
         ) {
             Ok(result) => return Ok(result),
-            Err(e) => last_err = Some(format!("{candidate}: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = Some(format!("{candidate}: {e}"));
+            }
+            // A launch/supervision failure other than a missing executable
+            // must not cause an automatic replay of a side-effecting script.
+            Err(e) => return Err(PolicyError::invalid_argument(format!("{candidate}: {e}"))),
         }
     }
     Err(PolicyError::invalid_argument(match last_err {
@@ -381,6 +428,109 @@ for (let i = 0; i < 1500; i++) { process.stdout.write(chunk); process.stderr.wri
     }
 
     #[test]
+    fn cancellation_terminates_managed_tree_and_releases_registry_slot() {
+        use super::super::tasks::{CancelResult, TaskRegistry};
+        let registry = TaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let survivor = dir.path().join("survived");
+        let task = registry.begin("run_command", "test").unwrap();
+        let id = task.id();
+        let started = Instant::now();
+        let child_script = format!(
+            "setTimeout(()=>require('fs').writeFileSync({},'bad'),2500)",
+            serde_json::to_string(&survivor.to_string_lossy()).unwrap()
+        );
+        let script=format!("const c=require('child_process').spawn(process.execPath,['-e',{}],{{stdio:'inherit'}});require('fs').writeFileSync({},'ready');setTimeout(()=>{{}},60000)",serde_json::to_string(&child_script).unwrap(),serde_json::to_string(&marker.to_string_lossy()).unwrap());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run_command_controlled(
+                    dir.path(),
+                    RunCommandRequest {
+                        program: "node".into(),
+                        args: vec!["-e".into(), script],
+                        cwd: None,
+                        timeout_ms: Some(15000),
+                        unrestricted: false,
+                    },
+                    Some(&task),
+                )
+            });
+            while !marker.exists() && started.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(marker.exists(), "command did not start");
+            assert_eq!(registry.cancel(&id), CancelResult::Requested);
+            let result = handle.join().unwrap().unwrap();
+            assert!(result.cancelled);
+            assert!(!result.timed_out);
+            assert!(started.elapsed() < Duration::from_secs(10));
+        });
+        drop(task);
+        assert!(registry.snapshot().tasks.is_empty());
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!survivor.exists(), "descendant survived cancel");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_cancellation_stops_real_script() {
+        use super::super::tasks::{CancelResult, TaskRegistry};
+        let registry = TaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = registry.begin("run_powershell", "test").unwrap();
+        let id = task.id();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let handle=scope.spawn(||run_power_shell_controlled(dir.path(),RunPowerShellRequest{
+                script:"Set-Content -LiteralPath 'ready.txt' -Value 'ready'; Start-Sleep -Seconds 8; Set-Content -LiteralPath 'survived.txt' -Value 'bad'\n".into(),
+                cwd:None,timeout_ms:Some(20000),unrestricted:false,
+            },Some(&task)));
+            while !dir.path().join("ready.txt").exists()
+                && started.elapsed() < Duration::from_secs(10)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                dir.path().join("ready.txt").exists(),
+                "PowerShell script did not start"
+            );
+            assert_eq!(registry.cancel(&id), CancelResult::Requested);
+            let result = handle.join().unwrap().unwrap();
+            assert!(result.cancelled);
+            assert!(!result.timed_out);
+            assert!(!dir.path().join("survived.txt").exists());
+        });
+        drop(task);
+        assert!(registry.snapshot().tasks.is_empty());
+    }
+
+    #[test]
+    fn cancellation_before_spawn_has_no_side_effect() {
+        use super::super::tasks::TaskRegistry;
+        let registry = TaskRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let task = registry.begin("run_command", "test").unwrap();
+        registry.cancel(&task.id());
+        let result = run_command_controlled(
+            dir.path(),
+            RunCommandRequest {
+                program: "node".into(),
+                args: vec![
+                    "-e".into(),
+                    "require('fs').writeFileSync('unexpected','bad')".into(),
+                ],
+                cwd: None,
+                timeout_ms: Some(5000),
+                unrestricted: false,
+            },
+            Some(&task),
+        );
+        assert_eq!(result.unwrap_err().code, "COMMAND_CANCELLED");
+        assert!(!dir.path().join("unexpected").exists());
+    }
+
+    #[test]
     fn short_timeout_kills_sleeper() {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
@@ -397,6 +547,24 @@ for (let i = 0; i < 1500; i++) { process.stdout.write(chunk); process.stderr.wri
         .unwrap();
         assert!(result.timed_out);
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn normal_parent_exit_does_not_wait_for_inherited_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let result=run_command(dir.path(),RunCommandRequest{
+            program:"node".into(),
+            args:vec!["-e".into(),r#"const {spawn}=require('child_process'); const c=spawn(process.execPath,['-e','setTimeout(()=>{},12000)'],{stdio:'inherit'}); c.unref(); console.log('parent done');"#.into()],
+            cwd:None,timeout_ms:Some(5000),unrestricted:false,
+        }).unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!result.timed_out);
+        assert!(result.stdout.contains("parent done"));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "descendant held output pipe open"
+        );
     }
 
     #[test]

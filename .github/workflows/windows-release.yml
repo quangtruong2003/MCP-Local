@@ -1,28 +1,23 @@
-# Windows release gate for the Lightpanda WSL browser runtime.
+# Windows release gate for the Local Workspace MCP Manager.
 #
-# Builds the NSIS installer and enforces every release condition in order:
-#   1. pinned Lightpanda/rootfs runtime manifest,
-#   2. Rust unit + browser MCP integration tests,
-#   3. the MANDATORY real-runtime browser integration suite (zero skips),
-#   4. frontend + NSIS build,
-#   5. the release verifier (licensing/source ref, no bundled browser engine,
-#      NSIS < 100 MiB, zero-skip runtime log).
-#
-# The real-runtime suite runs with LW_REQUIRE_LIGHTPANDA_RUNTIME_TESTS=1, which
-# turns any skipped runtime test into a hard failure. A release is therefore
-# never marked green on skipped mandatory runtime tests: if WSL2/Lightpanda
-# cannot be provisioned on the runner, the suite fails and the release is red.
-# Use a Windows runner/VM with WSL2 enabled for this job.
+# Builds the NSIS installer, generates its SHA-256 checksum for verified in-app
+# updates, enforces release checks, uploads artifacts, and publishes a GitHub
+# Release on `v*` tags.
 name: windows-release
 
 on:
   workflow_dispatch:
+    inputs:
+      require_wsl_runtime_tests:
+        description: "Require real WSL2 Lightpanda runtime integration tests (needs WSL2-capable runner)"
+        type: boolean
+        default: true
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-and-verify:
@@ -37,6 +32,17 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecars/tailscale-funnel/go.mod
+          cache-dependency-path: sidecars/tailscale-funnel/go.sum
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,22 +50,36 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Verify pinned Lightpanda runtime manifest
-        run: npm run verify:lightpanda-runtime
+      - name: Verify pinned Lightpanda runtime manifest and skill
+        run: |
+          npm run validate:skill
+          npm run verify:lightpanda-runtime
+          npm run verify:lightpanda-contract
+
+      - name: Frontend typecheck and unit tests
+        run: |
+          npx tsc --noEmit
+          npm test
+
+      - name: Test and build Tailscale Funnel sidecar
+        run: npm run build:sidecar
 
       - name: Rust library tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --workspace --lib -j 2
 
-      - name: Browser MCP integration tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --test browser_mcp_integration
+      - name: Browser & MCP integration tests
+        run: >
+          cargo test -p local-workspace-mcp-manager
+          --test mcp_integration
+          --test browser_mcp_integration
+          -j 2
 
       - name: Enable WSL2 (best effort)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
         shell: powershell
         run: |
           # A WSL2-capable runner is required for the mandatory real-runtime
@@ -69,9 +89,11 @@ jobs:
           wsl --install --no-launch
 
       - name: Real-runtime browser integration tests (zero skips required)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
         shell: bash
         run: |
           export LW_REQUIRE_LIGHTPANDA_RUNTIME_TESTS=1
+          mkdir -p src-tauri/target
           cargo test --manifest-path src-tauri/Cargo.toml --test browser_runtime_integration \
             --jobs 1 -- --nocapture 2>&1 \
             | tee src-tauri/target/browser-runtime-integration-release.log
@@ -84,11 +106,47 @@ jobs:
         run: npm run tauri build
 
       - name: Release gate (licensing, no bundled engine, size, zero-skip log)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-browser-release.ps1
+
+      - name: Generate installer SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "target/release/bundle/nsis"
+          $installers = @(Get-ChildItem -Path $nsisDir -Filter *.exe | Sort-Object LastWriteTime -Descending)
+          if ($installers.Count -eq 0) {
+            throw "No NSIS installer found in $nsisDir"
+          }
+          $nsis = $installers[0]
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nsis.FullName).Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii -LiteralPath "$($nsis.FullName).sha256" -Value "$hash  $($nsis.Name)`n"
+          Write-Host "Generated checksum for $($nsis.Name): $hash"
 
       - name: Upload NSIS artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-nsis
-          path: src-tauri/target/release/bundle/nsis/*.exe
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $files = @(Get-ChildItem -Path "target/release/bundle/nsis" -File | Where-Object { $_.Extension -in ".exe", ".sha256" } | Select-Object -ExpandProperty FullName)
+          if ($files.Count -eq 0) {
+            throw "No release assets found to publish."
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "Local Workspace MCP Manager $tag" --generate-notes
+          }

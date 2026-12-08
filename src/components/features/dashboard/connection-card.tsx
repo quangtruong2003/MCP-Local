@@ -117,7 +117,9 @@ const ENDPOINT_WARNING =
 
 interface Props {
   state: ConnectionState;
+  compact?: boolean;
   paused?: boolean;
+  unrestricted?: boolean;
   /** True while a lifecycle request (start/stop/retry) is in flight. */
   pending: boolean;
   onStart: () => void;
@@ -130,7 +132,9 @@ interface Props {
 
 export function ConnectionCard({
   state,
+  compact = false,
   paused = false,
+  unrestricted = false,
   pending,
   onStart,
   onStop,
@@ -150,6 +154,7 @@ export function ConnectionCard({
   const online = state.state === "online";
 
   const busy = pending || p.inProgress;
+  const showHelp = helpVisible && p.secondary?.key === "help";
 
   function runPrimary() {
     switch (p.primary.key) {
@@ -171,12 +176,21 @@ export function ConnectionCard({
   }
 
   return (
-    <Card className="gap-4 p-6">
-      <div className="flex items-center justify-between gap-3">
+    <Card className={compact?"min-w-0 gap-2.5 p-3":"gap-4 p-5"}>
+      <div className="flex flex-wrap items-center gap-2">
+        {compact?<span className="mr-auto text-sm font-semibold">Connection</span>:null}
         <StatusBadge state={state} paused={paused} />
+        {unrestricted && !compact && (
+          <span
+            className="rounded-md bg-destructive/15 px-2 py-0.5 text-xs font-medium text-destructive"
+            title="Full computer access is enabled"
+          >
+            Full computer access
+          </span>
+        )}
         {/* Online/verifying: the hostname is the useful companion fact — the
             state label itself would only duplicate the badge. */}
-        {fqdn ? (
+        {fqdn && !compact ? (
           <span
             className="min-w-0 truncate font-mono text-xs text-muted-foreground"
             title={fqdn}
@@ -185,15 +199,15 @@ export function ConnectionCard({
           </span>
         ) : null}
       </div>
-      <p aria-live="polite" className="text-sm text-muted-foreground">
-        {p.copy}
+      <p aria-live="polite" className={compact?"text-xs text-muted-foreground":"text-sm text-muted-foreground"}>
+        {online && paused ? "Connection is online, but tool access is paused." : p.copy}
       </p>
 
       <div className="flex flex-wrap items-center gap-2">
         {/* Online: Stop is routine teardown, not the hero action — the
             endpoint panel above is what the user came for. */}
         <Button
-          size={online ? "default" : "lg"}
+          size={compact ? "sm" : online ? "default" : "lg"}
           variant={online ? "outline" : "default"}
           onClick={runPrimary}
           disabled={busy || p.primary.key === "wait"}
@@ -206,7 +220,7 @@ export function ConnectionCard({
             <Button
               variant="secondary"
               onClick={() => setHelpVisible((visible) => !visible)}
-              aria-expanded={helpVisible}
+              aria-expanded={showHelp}
               disabled={busy}
             >
               <LifeBuoy aria-hidden="true" />
@@ -220,7 +234,7 @@ export function ConnectionCard({
         ) : null}
       </div>
 
-      {helpVisible ? (
+      {showHelp ? (
         <div className="rounded-md border bg-muted/50 p-4 text-sm">
           {state.state === "needs_https_setup" ? (
             <>
@@ -230,6 +244,7 @@ export function ConnectionCard({
                 console. Once enabled, press Retry.
               </p>
               <Button
+                type="button"
                 variant="link"
                 className="mt-1 h-auto px-0"
                 onClick={() => onOpenAdmin("https://login.tailscale.com/admin/settings/dns")}
@@ -245,6 +260,7 @@ export function ConnectionCard({
                 node attribute). Once approved, press Retry.
               </p>
               <Button
+                type="button"
                 variant="link"
                 className="mt-1 h-auto px-0"
                 onClick={() => onOpenAdmin("https://login.tailscale.com/admin/acls")}
@@ -258,6 +274,7 @@ export function ConnectionCard({
 
       {endpoint ? (
         <EndpointField
+          compact={compact}
           url={endpoint}
           hint={ENDPOINT_WARNING}
           onOpen={() => onOpenAdmin(endpoint)}

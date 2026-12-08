@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, parseErrorMessage } from "../api";
 import type { AuditEvent } from "../api";
@@ -16,6 +16,38 @@ export function mergeAuditEvents(
   const byId = new Map(events.map((event) => [event.id, event]));
   for (const event of incoming) byId.set(event.id, event);
   return [...byId.values()].sort((a, b) => b.id - a.id).slice(0, MAX_EVENTS);
+}
+
+/** Coalesce bursty live rows without growing an unbounded pending queue.
+ * Persisted audit rows are immutable; only the latest 100 are ever displayed. */
+export function createAuditBatch(apply: (rows: AuditEvent[]) => void, delay = 40) {
+  const pending = new Map<number, AuditEvent>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  return {
+    push(rows: AuditEvent[]) {
+      if (disposed || !rows.length) return;
+      for (const row of rows) pending.set(row.id, row);
+      // Compact only when the bounded staging map fills, rather than sorting
+      // the entire visible list for every individual incoming event.
+      if (pending.size > MAX_EVENTS * 2) {
+        const newest = mergeAuditEvents([], [...pending.values()]);
+        pending.clear();
+        for (const row of newest) pending.set(row.id, row);
+      }
+      if (timer === undefined) timer = setTimeout(() => {
+        timer = undefined;
+        const batch = mergeAuditEvents([], [...pending.values()]);
+        pending.clear();
+        if (!disposed) apply(batch);
+      }, delay);
+    },
+    dispose() {
+      disposed = true;
+      clearTimeout(timer);
+      pending.clear();
+    },
+  };
 }
 
 export interface AuditSubscription {
@@ -84,9 +116,67 @@ export function subscribeToAuditEvents(sub: AuditSubscription): () => void {
   };
 }
 
-export function useAudit(reportError: (m: string) => void) {
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+let eventsSnapshot: AuditEvent[] = [];
+let agentChangeSnapshot: number | undefined;
+const eventListeners = new Set<() => void>();
+const agentListeners = new Set<() => void>();
 
+function sameAuditList(a: AuditEvent[], b: AuditEvent[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].ts !== b[i].ts || a[i].decision !== b[i].decision) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyStoreUpdate(updater: (events: AuditEvent[]) => AuditEvent[]) {
+  const next = updater(eventsSnapshot);
+  if (sameAuditList(eventsSnapshot, next)) return;
+  eventsSnapshot = next;
+  for (const listener of eventListeners) listener();
+}
+
+function observeAgentChange(rows: AuditEvent[]) {
+  const latest = rows.reduce(
+    (id, row) =>
+      row.op === "update_agent_settings" && row.decision === "allow"
+        ? Math.max(id, row.id)
+        : id,
+    0,
+  );
+  if (latest > (agentChangeSnapshot ?? 0)) {
+    agentChangeSnapshot = latest;
+    for (const listener of agentListeners) listener();
+  }
+}
+
+function subscribeEvents(listener: () => void) {
+  eventListeners.add(listener);
+  return () => {
+    eventListeners.delete(listener);
+  };
+}
+
+function getEventsSnapshot() {
+  return eventsSnapshot;
+}
+
+function subscribeAgentChange(listener: () => void) {
+  agentListeners.add(listener);
+  return () => {
+    agentListeners.delete(listener);
+  };
+}
+
+function getAgentChangeSnapshot() {
+  return agentChangeSnapshot;
+}
+
+/** Subscribes to live audit events without subscribing the caller to every row update. */
+export function useAuditCapture(reportError: (m: string) => void) {
   // Stable error reporting so the subscription effect mounts exactly once.
   // Re-subscribing on callback identity changes would open gaps in which
   // recorded events could be missed.
@@ -98,23 +188,58 @@ export function useAudit(reportError: (m: string) => void) {
   const refreshAudit = useMemo(
     () =>
       createAuditRefresh(
-        setAuditEvents,
-        api.recentAudit,
+        applyStoreUpdate,
+        async () => {
+          const rows = await api.recentAudit();
+          observeAgentChange(rows);
+          return rows;
+        },
         (message) => reportErrorRef.current(message),
       ),
     [],
   );
 
   useEffect(() => {
-    return subscribeToAuditEvents({
+    const batch = createAuditBatch((incoming) =>
+      applyStoreUpdate((events) => mergeAuditEvents(events, incoming)),
+    );
+    const unsubscribe = subscribeToAuditEvents({
       listenAudit: (onEvent) =>
         listen<AuditEvent>("audit-recorded", (event) => onEvent(event.payload)),
       fetchSnapshot: api.recentAudit,
-      apply: (incoming) =>
-        setAuditEvents((events) => mergeAuditEvents(events, incoming)),
+      apply: (incoming) => {
+        observeAgentChange(incoming);
+        batch.push(incoming);
+      },
       reportError: (message) => reportErrorRef.current(message),
     });
+    return () => {
+      unsubscribe();
+      batch.dispose();
+    };
   }, []);
 
-  return { auditEvents, refreshAudit };
+  return { refreshAudit };
+}
+
+/** Subscribes to the live audit list; mount only inside ActivityPage so bursts do not re-render App. */
+export function useAuditEvents(): AuditEvent[] {
+  return useSyncExternalStore(subscribeEvents, getEventsSnapshot, getEventsSnapshot);
+}
+
+/** Subscribes only to successful agent-settings changes made via MCP. */
+export function useAgentSettingsSignal(): number | undefined {
+  return useSyncExternalStore(
+    subscribeAgentChange,
+    getAgentChangeSnapshot,
+    getAgentChangeSnapshot,
+  );
+}
+
+export function useAudit(reportError: (m: string) => void) {
+  const { refreshAudit } = useAuditCapture(reportError);
+  const auditEvents = useAuditEvents();
+  const lastAgentChange = useAgentSettingsSignal();
+  const getRefresh = useCallback(() => refreshAudit(), [refreshAudit]);
+  return { auditEvents, refreshAudit: getRefresh, lastAgentChange };
 }

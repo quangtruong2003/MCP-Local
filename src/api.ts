@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternalLink } from "@/lib/external-links";
 
 import type {
   AppError,
@@ -8,6 +9,8 @@ import type {
   ConnectionStatus,
   DiagnosticsReport,
   ExecutionMode,
+  InstallUpdateResult,
+  UpdateInfo,
   Workspace,
 } from "@/lib/types";
 
@@ -21,10 +24,20 @@ export type {
   ConnectionState,
   DiagnosticsReport,
   ExecutionMode,
+  InstallUpdateResult,
   ThemePreference,
+  UpdateInfo,
+  UpdateProgress,
   ViewId,
   Workspace,
 } from "@/lib/types";
+
+export interface ExecutionTask { id:string; kind:string; workspace:string; elapsed_ms:number; status:"running"|"cancelling"|"finishing"; matching_active:number }
+export interface FinishedExecutionTask {id:string;kind:string;workspace:string;elapsed_ms:number;outcome:"success"|"failed"|"timeout"|"cancelled"|"interrupted"}
+export interface ExecutionTasks {limit:number; admitted:number; tasks:ExecutionTask[]; recent:FinishedExecutionTask[]}
+export type CancelExecutionResult="requested"|"already_requested"|"finishing"|"not_found";
+
+export interface AuditHistoryPage { events: AuditEvent[]; upper_id: number; next_before: number | null }
 
 export interface AuditEvent {
   id: number;
@@ -37,11 +50,6 @@ export interface AuditEvent {
   error_code?: string | null;
   path?: string | null;
   detail?: unknown;
-}
-
-export interface ServerStatus {
-  port: number;
-  paused: boolean;
 }
 
 /**
@@ -70,9 +78,22 @@ export function parseErrorMessage(err: unknown): string {
 }
 
 export const api = {
+  computerStatus:()=>invoke<import('@/lib/computer-use').ComputerStatus>('computer_status'),
+  computerListWindows:()=>invoke<import('@/lib/computer-use').ComputerWindow[]>('computer_list_windows'),
+  computerStartSession:(targetId:string)=>invoke<import('@/lib/computer-use').ComputerStatus>('computer_start_session',{targetId}),
+  computerActivateTarget:(activationId:string)=>invoke<import('@/lib/computer-use').ComputerStatus>('computer_activate_target',{activationId}),
+  computerStopSession:()=>invoke<import('@/lib/computer-use').ComputerStatus>('computer_stop_session'),
+  computerPreview:(observationId:string)=>invoke<string|null>('computer_preview',{observationId}),
+  activeExecutionTasks:()=>invoke<ExecutionTasks>("active_execution_tasks"),
+  cancelExecutionTask:(id:string)=>invoke<CancelExecutionResult>("cancel_execution_task",{id}),
+  monitorSnapshot: (hours: import("@/lib/usage").UsageHours) => invoke<import("@/lib/monitoring").MonitorSnapshot>("monitor_snapshot", { hours }),
+  sessionDetail: (id: string, before?: number) => invoke<import("@/lib/monitoring").SessionDetail>("session_detail", { id, before: before ?? null }),
+  usageSnapshot: (hours: import("@/lib/usage").UsageHours) => invoke<import("@/lib/usage").UsageSnapshot>("usage_snapshot", { hours }),
   // Workspaces & audit
-  addWorkspace: (rootPath: string, name?: string) =>
-    invoke<Workspace>("add_workspace", { rootPath, name: name ?? null }),
+  addWorkspace: (rootPath: string, name?: string, profile: import("@/lib/permission-profiles").PermissionProfile = "read_only") =>
+    invoke<Workspace>("add_workspace", { rootPath, name: name ?? null, profile }),
+  setWorkspaceProfile: (id: string, profile: import("@/lib/permission-profiles").PermissionProfile) =>
+    invoke<void>("set_workspace_profile", { id, profile }),
   listDrives: () => invoke<string[]>("list_drives"),
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   setCapabilities: (id: string, canRead: boolean, canWrite: boolean) =>
@@ -82,7 +103,7 @@ export const api = {
   removeWorkspace: (id: string) => invoke<void>("remove_workspace", { id }),
   setPaused: (paused: boolean) => invoke<void>("set_paused", { paused }),
   recentAudit: () => invoke<AuditEvent[]>("recent_audit"),
-  serverStatus: () => invoke<ServerStatus>("server_status"),
+  auditHistoryPage: (upperId:number|null,before:number|null,decision:string|null,query:string) => invoke<AuditHistoryPage>("audit_history_page",{upperId,before,decision,query}),
 
   // Connection lifecycle
   connectionStatus: () => invoke<ConnectionStatus>("connection_status"),
@@ -97,8 +118,8 @@ export const api = {
 
   // Settings
   getAppSettings: () => invoke<AppSettings>("get_app_settings"),
-  updateAppSettings: (settings: AppSettings) =>
-    invoke<AppSettings>("update_app_settings", { settings }),
+  updateAppSettings: (patch: Partial<Omit<AppSettings,"version">>) =>
+    invoke<AppSettings>("update_app_settings", { patch }),
 
   // Browser automation diagnostics & maintenance (desktop-only; never exposed
   // as MCP tools). Status reads are side-effect free: opening Settings never
@@ -109,9 +130,21 @@ export const api = {
   resetBrowserData: () => invoke<BrowserRuntimeStatus>("reset_browser_data"),
   removeBrowserRuntime: () => invoke<BrowserRuntimeStatus>("remove_browser_runtime"),
 
+  // App updates (GitHub Releases)
+  appVersion: () => invoke<string>("app_version"),
+  checkForUpdate: () => invoke<UpdateInfo>("check_for_update"),
+  installUpdate: (expectedTag?: string | null) =>
+    invoke<InstallUpdateResult>("install_update", { expectedTag: expectedTag ?? null }),
+
   /**
-   * Opens a URL in the system browser. The Tauri opener capability restricts
-   * this to Tailscale domains only; anything else is rejected by the backend.
+   * Opens a validated `http(s)` URL in the system browser (or `window.open`
+   * when running outside Tauri IPC). Rejects unsafe schemes and surfaces
+   * opener errors cleanly.
    */
-  openExternalUrl: (url: string) => openUrl(url),
+  openExternalUrl: async (url: string): Promise<void> => {
+    const hasTauri =
+      typeof window !== "undefined" &&
+      Boolean((window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    await openExternalLink(url, hasTauri ? openUrl : undefined);
+  },
 };

@@ -1,9 +1,14 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
   MAX_EVENTS,
   createAuditRefresh,
+  createAuditBatch,
   mergeAuditEvents,
   subscribeToAuditEvents,
+  useAgentSettingsSignal,
+  useAuditEvents,
 } from "./use-audit";
 import type { AuditEvent } from "../api";
 
@@ -237,5 +242,66 @@ describe("createAuditRefresh (manual refresh path)", () => {
     expect(reportError.mock.calls[0][0]).toContain("boom");
     expect(apply).not.toHaveBeenCalled();
     expect(state.map((e) => e.id)).toEqual([1]);
+  });
+});
+
+describe("createAuditBatch", () => {
+  it("coalesces a burst into one update and retains newest rows", () => {
+    vi.useFakeTimers();
+    try {
+      const apply = vi.fn();
+      const batch = createAuditBatch(apply);
+      for (let i = 1; i <= 1000; i++) batch.push([ev(i)]);
+      batch.push([ev(4), ev(999)]);
+      expect(apply).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(40);
+      expect(apply).toHaveBeenCalledTimes(1);
+      const rows = apply.mock.calls[0][0] as AuditEvent[];
+      expect(rows.map(row => row.id)).toEqual(Array.from({length:100},(_,i)=>1000-i));
+      batch.push([ev(1001)]);
+      vi.advanceTimersByTime(40);
+      expect(apply).toHaveBeenCalledTimes(2);
+      batch.dispose();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("disposes scheduled work and ignores late deliveries", () => {
+    vi.useFakeTimers();
+    try {
+      const apply = vi.fn();
+      const batch = createAuditBatch(apply);
+      batch.push([ev(1)]);
+      batch.dispose();
+      batch.push([ev(2)]);
+      vi.runAllTimers();
+      expect(apply).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("compacts staging when a burst exceeds 2x MAX_EVENTS without losing newest rows", () => {
+    vi.useFakeTimers();
+    try {
+      const apply = vi.fn();
+      const batch = createAuditBatch(apply);
+      for (let i = 1; i <= MAX_EVENTS * 2 + 25; i++) batch.push([ev(i)]);
+      vi.advanceTimersByTime(40);
+      expect(apply).toHaveBeenCalledTimes(1);
+      const rows = apply.mock.calls[0][0] as AuditEvent[];
+      expect(rows).toHaveLength(MAX_EVENTS);
+      expect(rows[0].id).toBe(MAX_EVENTS * 2 + 25);
+      expect(rows[MAX_EVENTS - 1].id).toBe(MAX_EVENTS + 26);
+      batch.dispose();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("audit external store selectors", () => {
+  it("reads audit events and agent-settings signal cleanly during static render", () => {
+    function Probe() {
+      const events = useAuditEvents();
+      const signal = useAgentSettingsSignal();
+      return createElement("div", null, `${events.length}:${String(signal)}`);
+    }
+    expect(renderToStaticMarkup(createElement(Probe))).toBe("<div>0:undefined</div>");
   });
 });
