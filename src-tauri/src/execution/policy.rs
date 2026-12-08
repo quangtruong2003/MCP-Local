@@ -296,7 +296,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ws");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        (dir, root)
+        (dir, dunce::canonicalize(root).unwrap())
     }
 
     #[test]
