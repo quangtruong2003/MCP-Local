@@ -238,10 +238,20 @@ fn pick_sha256_asset<'a>(
 }
 
 /// Parses a 64-character lowercase hex SHA-256 digest from a `.sha256` file or
-/// multi-line `SHA256SUMS.txt`.
+/// multi-line `SHA256SUMS.txt` (handling filenames with spaces and GitHub's
+/// space-to-dot asset normalization).
 pub fn parse_expected_sha256(content: &str, installer_name: &str) -> Option<String> {
-    let target = installer_name.to_ascii_lowercase();
-    let mut fallback: Option<String> = None;
+    let normalize_name = |name: &str| {
+        name.trim()
+            .trim_start_matches('*')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase()
+            .replace(' ', ".")
+    };
+    let target = normalize_name(installer_name);
+    let mut single_line_hash: Option<String> = None;
     let mut valid_line_count = 0usize;
 
     for raw_line in content.lines() {
@@ -249,31 +259,27 @@ pub fn parse_expected_sha256(content: &str, installer_name: &str) -> Option<Stri
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut tokens = line.split_whitespace();
-        let hash = tokens.next()?;
+        let (hash, rest) = match line.split_once(char::is_whitespace) {
+            Some((h, r)) => (h, Some(r.trim())),
+            None => (line, None),
+        };
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let normalized = hash.to_ascii_lowercase();
         valid_line_count += 1;
 
-        if let Some(file_token) = tokens.next() {
-            let cleaned = file_token
-                .trim_start_matches('*')
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(file_token)
-                .to_ascii_lowercase();
-            if cleaned == target {
+        if let Some(file_part) = rest.filter(|s| !s.is_empty()) {
+            if normalize_name(file_part) == target {
                 return Some(normalized);
             }
-        } else if fallback.is_none() {
-            fallback = Some(normalized);
+        } else if single_line_hash.is_none() {
+            single_line_hash = Some(normalized);
         }
     }
 
     if valid_line_count == 1 {
-        fallback
+        single_line_hash
     } else {
         None
     }
@@ -836,6 +842,13 @@ mod tests {
                 "App_0.3.0_x64-setup.exe"
             ),
             Some(hash_b)
+        );
+        assert_eq!(
+            parse_expected_sha256(
+                &format!("{hash_a}  Local Workspace MCP Manager_0.2.2_x64-setup.exe\n"),
+                "Local.Workspace.MCP.Manager_0.2.2_x64-setup.exe"
+            ),
+            Some(hash_a.clone())
         );
         assert_eq!(
             parse_expected_sha256("not-a-hash  App_0.3.0_x64-setup.exe", "App_0.3.0_x64-setup.exe"),

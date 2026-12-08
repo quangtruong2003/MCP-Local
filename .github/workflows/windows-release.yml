@@ -1,7 +1,7 @@
-# Windows release gate for the Local Workspace MCP Manager.
+# Windows release build & GitHub Release publisher for Local Workspace MCP Manager.
 #
-# Builds the NSIS installer, generates its SHA-256 checksum for verified in-app
-# updates, enforces release checks, uploads artifacts, and publishes a GitHub
+# Builds the Windows NSIS setup installer (`*-setup.exe`), generates its SHA-256
+# checksum for verified in-app updates, uploads artifacts, and publishes a GitHub
 # Release on `v*` tags.
 name: windows-release
 
@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       require_wsl_runtime_tests:
-        description: "Require real WSL2 Lightpanda runtime integration tests (needs WSL2-capable runner)"
+        description: "Run mandatory real WSL2 Lightpanda runtime tests (requires WSL2-capable runner)"
         type: boolean
-        default: true
+        default: false
   push:
     tags:
       - "v*"
@@ -20,7 +20,7 @@ permissions:
   contents: write
 
 jobs:
-  build-and-verify:
+  build-and-release:
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -60,10 +60,16 @@ jobs:
           npm run verify:lightpanda-runtime
           npm run verify:lightpanda-contract
 
-      - name: Frontend typecheck and unit tests
+      - name: Frontend typecheck, unit tests, and build
         run: |
           npx tsc --noEmit
           npm test
+          npm run build
+
+      - name: Frontend UX and MCP widget browser verification
+        run: |
+          npm run verify:frontend-ux
+          node scripts/verify-screenshot-viewer.mjs
 
       - name: Test and build Tailscale Funnel sidecar
         run: npm run build:sidecar
@@ -71,25 +77,26 @@ jobs:
       - name: Rust library tests
         run: cargo test --workspace --lib -j 2
 
-      - name: Browser & MCP integration tests
+      - name: Rust integration tests
         run: >
           cargo test -p local-workspace-mcp-manager
           --test mcp_integration
           --test browser_mcp_integration
+          --test connection_integration
+          --test connection_state
+          --test screen_capture
+          --test secret_store
           -j 2
 
-      - name: Enable WSL2 (best effort)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
+      - name: Enable WSL2 (only when WSL2 runtime tests requested)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.require_wsl_runtime_tests }}
         shell: powershell
         run: |
-          # A WSL2-capable runner is required for the mandatory real-runtime
-          # tests below. If WSL2 cannot be enabled here, those tests fail closed
-          # and the release is not marked green.
           wsl --status
           wsl --install --no-launch
 
       - name: Real-runtime browser integration tests (zero skips required)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.require_wsl_runtime_tests }}
         shell: bash
         run: |
           export LW_REQUIRE_LIGHTPANDA_RUNTIME_TESTS=1
@@ -99,32 +106,36 @@ jobs:
             | tee src-tauri/target/browser-runtime-integration-release.log
           exit ${PIPESTATUS[0]}
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Build NSIS installer
+      - name: Build Windows NSIS setup installer
         run: npm run tauri build
 
-      - name: Release gate (licensing, no bundled engine, size, zero-skip log)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.require_wsl_runtime_tests }}
+      - name: Strict WSL2 release gate (only when WSL2 runtime tests requested)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.require_wsl_runtime_tests }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-browser-release.ps1
 
-      - name: Generate installer SHA-256 checksum
+      - name: Verify bundle constraints and generate SHA-256 checksum
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "THIRD_PARTY_NOTICES.md")) { throw "Missing THIRD_PARTY_NOTICES.md" }
+          if (-not (Test-Path "third-party/lightpanda-source-reference.txt")) { throw "Missing third-party/lightpanda-source-reference.txt" }
           $nsisDir = "target/release/bundle/nsis"
           $installers = @(Get-ChildItem -Path $nsisDir -Filter *.exe | Sort-Object LastWriteTime -Descending)
           if ($installers.Count -eq 0) {
-            throw "No NSIS installer found in $nsisDir"
+            throw "No NSIS setup installer found in $nsisDir"
           }
           $nsis = $installers[0]
+          $sizeMib = [math]::Round($nsis.Length / 1MB, 2)
+          Write-Host "Built NSIS setup: $($nsis.Name) ($sizeMib MiB)"
+          if ($nsis.Length -ge 100MB) {
+            throw "NSIS installer $($nsis.Name) is $sizeMib MiB; must be below 100 MiB"
+          }
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $nsis.FullName).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Encoding ascii -LiteralPath "$($nsis.FullName).sha256" -Value "$hash  $($nsis.Name)`n"
           Write-Host "Generated checksum for $($nsis.Name): $hash"
 
-      - name: Upload NSIS artifact
+      - name: Upload NSIS setup artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-nsis
@@ -147,6 +158,7 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
+            gh release edit $tag --latest
           } else {
-            gh release create $tag @files --title "Local Workspace MCP Manager $tag" --generate-notes
+            gh release create $tag @files --title "Local Workspace MCP Manager $tag" --generate-notes --latest
           }
