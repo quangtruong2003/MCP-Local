@@ -54,7 +54,7 @@ pub fn search_text(
 
     let mut matches = Vec::new();
     let mut truncated = false;
-    'outer: for entry in walker(root).build().flatten() {
+    'outer: for entry in walker(&root_c).build().flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }

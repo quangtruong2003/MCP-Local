@@ -28,7 +28,7 @@ pub fn find_files(
 
     let mut paths = Vec::new();
     let mut truncated = false;
-    for entry in walker(root).build().flatten() {
+    for entry in walker(&root_c).build().flatten() {
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
