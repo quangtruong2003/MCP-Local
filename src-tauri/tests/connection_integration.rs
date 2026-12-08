@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,55 +30,60 @@ const HOSTNAME: &str = "box.tailnet.ts.net";
 const PORT: u16 = 8787;
 const WAIT: Duration = Duration::from_secs(10);
 
-/// Locates the fake sidecar example binary built by cargo. Prefers
-/// `<profile>/examples/fake_sidecar(.exe)` next to the test executable,
-/// falling back to the target dir reported by cargo at compile time.
+static FAKE_SIDECAR_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Builds the fake sidecar example once per test binary and returns the exact
+/// executable path reported by Cargo (`--message-format=json`), which stays
+/// accurate across workspace target directories and Cargo build-dir layouts.
 fn fake_sidecar_exe() -> PathBuf {
-    let name = format!("fake_sidecar{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(mut path) = std::env::current_exe() {
-        path.pop(); // debug/ or release/
-        path.pop(); // deps/
-        let candidate = path.join("examples").join(&name);
-        if candidate.is_file() {
-            return candidate;
-        }
-        // Some layouts keep examples beside the top profile dir already.
-        let candidate = path.join(&name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    // `env!` would fail to compile when the variable is unset (plain
-    // `cargo test` outside CI); fall back to the workspace-local default.
-    // The profile must match the running test binary: a release test run
-    // must not trigger a full debug dependency rebuild just to produce the
-    // fixture.
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    PathBuf::from(option_env!("CARGO_TARGET_DIR").unwrap_or("target"))
-        .join(profile)
-        .join("examples")
-        .join(name)
+    FAKE_SIDECAR_EXE
+        .get_or_init(|| {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let mut cmd = Command::new(cargo);
+            cmd.args([
+                "build",
+                "--example",
+                "fake_sidecar",
+                "--message-format=json-render-diagnostics",
+            ])
+            .current_dir(&manifest);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let output = cmd
+                .output()
+                .expect("failed to run cargo build --example fake_sidecar");
+            assert!(
+                output.status.success(),
+                "building fake_sidecar example failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if msg.get("reason").and_then(|v| v.as_str()) == Some("compiler-artifact")
+                    && msg
+                        .pointer("/target/name")
+                        .and_then(|v| v.as_str())
+                        == Some("fake_sidecar")
+                {
+                    if let Some(exe) = msg.get("executable").and_then(|v| v.as_str()) {
+                        let path = PathBuf::from(exe);
+                        if path.is_file() {
+                            return path;
+                        }
+                    }
+                }
+            }
+            panic!("fake_sidecar executable not reported by cargo build output");
+        })
+        .clone()
 }
 
-/// Builds the fake fixture before each scenario. `cargo test` does not
-/// rebuild examples automatically, and a stale fixture would silently
-/// exercise outdated behavior — so always invoke the (fast, incremental)
-/// build. The example is built in the same profile as the running test
-/// binary so a release test run reuses the warm release artifacts instead
-/// of rebuilding the whole dependency tree in debug.
 fn ensure_fake_built() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    cmd.arg("build")
-        .arg("--example")
-        .arg("fake_sidecar")
-        .current_dir(&manifest);
-    if !cfg!(debug_assertions) {
-        cmd.arg("--release");
-    }
-    let status = cmd.status().expect("failed to run cargo build --example fake_sidecar");
-    assert!(status.success(), "building fake_sidecar example failed");
     let exe = fake_sidecar_exe();
     assert!(
         exe.is_file(),
