@@ -172,6 +172,7 @@ pub fn run() {
             app.manage(UiFlags {
                 close_to_tray: AtomicBool::new(app_settings.close_to_tray),
             });
+            app.manage(tray::MainWindowHealth::default());
             // Mirror the persisted unrestricted-access preference into the
             // live pipeline flag (default off).
             core.unrestricted.set(app_settings.unrestricted_access);
@@ -196,15 +197,9 @@ pub fn run() {
             tray::build(app.handle()).map_err(|e| format!("tray init failed: {e}"))?;
 
             // The window is created hidden (config `visible: false`) so a
-            // minimized-to-tray launch never flashes it. Show it unless the
-            // user opted to start in the tray; the tray menu and the
-            // single-instance handler reveal it on demand.
-            if !app_settings.start_minimized_to_tray {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
+            // minimized-to-tray launch never flashes it. Attach WebView2
+            // recovery and sync visibility/memory target with tray state.
+            tray::init_main_window(app.handle(), app_settings.start_minimized_to_tray);
 
             if app_settings.start_on_launch {
                 let handle = app.handle().clone();
@@ -274,12 +269,21 @@ pub fn run() {
                     .load(Ordering::Relaxed);
                 if hide {
                     api.prevent_close();
-                    if let Some(window) = app_handle.get_webview_window("main") {
-                        let _ = window.hide();
-                    }
+                    tray::hide_main_window(app_handle);
                 }
             }
-            tauri::RunEvent::ExitRequested { .. } => {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == "main" => {
+                tray::handle_main_window_destroyed(app_handle);
+            }
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if code.is_none() && tray::is_recreating_main_window(app_handle) {
+                    api.prevent_exit();
+                    return;
+                }
                 // Gracefully stop both managed child-process trees. Their Job
                 // Objects remain the orphan-safety net if teardown interrupts
                 // either async stop.

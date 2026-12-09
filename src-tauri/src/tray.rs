@@ -6,7 +6,11 @@
 //! arrive from the connection-status emitter and the pause command and are
 //! always applied on the main thread.
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use std::time::{Duration, Instant};
 
 use tauri::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -98,14 +102,308 @@ pub fn build(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Tracks main-window visibility and WebView2 crash-recovery state.
+///
+/// Tauri's `WebviewWindow::show`/`hide` only toggles the outer OS window; it
+/// does not call `ICoreWebView2Controller::SetIsVisible` on Windows. Tracking
+/// visibility here lets us keep WebView2 paused in low-memory mode while hidden
+/// in the tray and recover cleanly if a renderer/GPU/browser process crashes.
+#[derive(Default)]
+pub struct MainWindowHealth {
+    visible: AtomicBool,
+    needs_reload: AtomicBool,
+    recreating: AtomicBool,
+    recovery_guard: Mutex<ProcessRecoveryGuard>,
+}
+
+#[derive(Default)]
+struct ProcessRecoveryGuard {
+    window_start: Option<Instant>,
+    last_attempt: Option<Instant>,
+    attempts: u32,
+}
+
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2);
+const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RECOVERIES_PER_WINDOW: u32 = 5;
+
+impl ProcessRecoveryGuard {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn allow(&mut self, now: Instant) -> bool {
+        if let Some(start) = self.window_start {
+            if now.saturating_duration_since(start) >= RECOVERY_WINDOW {
+                self.window_start = None;
+                self.attempts = 0;
+            }
+        }
+        if let Some(last) = self.last_attempt {
+            if now.saturating_duration_since(last) < RECOVERY_COOLDOWN {
+                return false;
+            }
+        }
+        if self.attempts >= MAX_RECOVERIES_PER_WINDOW {
+            return false;
+        }
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.last_attempt = Some(now);
+        self.attempts += 1;
+        true
+    }
+}
+
+impl MainWindowHealth {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn allow_recovery(&self, now: Instant) -> bool {
+        self.recovery_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(now)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum ProcessFailureRecovery {
+    Ignore,
+    Reload,
+    RecreateWindow,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_process_failure(kind_code: i32) -> ProcessFailureRecovery {
+    match kind_code {
+        // COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+        0 => ProcessFailureRecovery::RecreateWindow,
+        // RENDER_PROCESS_EXITED (1), RENDER_PROCESS_UNRESPONSIVE (2),
+        // FRAME_RENDER_PROCESS_EXITED (3), GPU_PROCESS_EXITED (6)
+        1 | 2 | 3 | 6 => ProcessFailureRecovery::Reload,
+        _ => ProcessFailureRecovery::Ignore,
+    }
+}
+
+/// Initializes main-window crash recovery and initial tray/visible state.
+pub fn init_main_window(app: &tauri::AppHandle, start_minimized_to_tray: bool) {
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window("main") {
+        attach_webview_recovery(app, &window);
+    }
+    if start_minimized_to_tray {
+        hide_main_window(app);
+    } else {
+        show_main_window(app);
+    }
+}
+
 /// Shows and focuses the main window; used by tray open and by the
 /// single-instance handler when a second launch is attempted.
 pub fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    if let Some(health) = app.try_state::<MainWindowHealth>() {
+        health.visible.store(true, Ordering::Release);
     }
+    let Some(window) = app.get_webview_window("main") else {
+        recreate_main_window_now(app);
+        return;
+    };
+    let reload = app
+        .try_state::<MainWindowHealth>()
+        .map(|h| h.needs_reload.swap(false, Ordering::AcqRel))
+        .unwrap_or(false);
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    #[cfg(windows)]
+    sync_webview_visibility(&window, true, reload);
+    #[cfg(not(windows))]
+    if reload {
+        let _ = window.reload();
+    }
+}
+
+/// Hides the main window to the system tray and pauses WebView2 rendering.
+pub fn hide_main_window(app: &tauri::AppHandle) {
+    if let Some(health) = app.try_state::<MainWindowHealth>() {
+        health.visible.store(false, Ordering::Release);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+        #[cfg(windows)]
+        sync_webview_visibility(&window, false, false);
+    }
+}
+
+/// Returns true while the main window is being rebuilt after a fatal WebView2
+/// browser-process exit so `ExitRequested` keeps the tray app alive.
+pub fn is_recreating_main_window(app: &tauri::AppHandle) -> bool {
+    app.try_state::<MainWindowHealth>()
+        .map(|h| h.recreating.load(Ordering::Acquire))
+        .unwrap_or(false)
+}
+
+/// Rebuilds the main window after its dead WebView2 instance is destroyed.
+pub fn handle_main_window_destroyed(app: &tauri::AppHandle) {
+    if !is_recreating_main_window(app) {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || recreate_main_window_now(&handle));
+}
+
+fn recreate_main_window_now(app: &tauri::AppHandle) {
+    let want_visible = app
+        .try_state::<MainWindowHealth>()
+        .map(|h| h.visible.load(Ordering::Acquire))
+        .unwrap_or(false);
+    if app.get_webview_window("main").is_some() {
+        if let Some(health) = app.try_state::<MainWindowHealth>() {
+            health.recreating.store(false, Ordering::Release);
+        }
+        return;
+    }
+    let Some(config) = app.config().app.windows.first() else {
+        if let Some(health) = app.try_state::<MainWindowHealth>() {
+            health.recreating.store(false, Ordering::Release);
+        }
+        return;
+    };
+    match tauri::WebviewWindowBuilder::from_config(app, config).and_then(|b| b.build()) {
+        Ok(window) => {
+            #[cfg(windows)]
+            attach_webview_recovery(app, &window);
+            let _ = window;
+            if let Some(health) = app.try_state::<MainWindowHealth>() {
+                health.recreating.store(false, Ordering::Release);
+            }
+            if want_visible {
+                show_main_window(app);
+            } else {
+                hide_main_window(app);
+            }
+        }
+        Err(err) => {
+            if let Some(health) = app.try_state::<MainWindowHealth>() {
+                health.recreating.store(false, Ordering::Release);
+            }
+            eprintln!("failed to recreate main window: {err}");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sync_webview_visibility(window: &tauri::WebviewWindow, visible: bool, reload: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    };
+    use windows_core::Interface as _;
+
+    let _ = window.with_webview(move |wv| {
+        let controller = wv.controller();
+        unsafe {
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                    let level = if visible {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                    } else {
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                    };
+                    let _ = wv19.SetMemoryUsageTargetLevel(level);
+                }
+                let _ = controller.SetIsVisible(visible);
+                if visible {
+                    let _ = controller.NotifyParentWindowPositionChanged();
+                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    if reload {
+                        let _ = core.Reload();
+                    }
+                }
+            } else {
+                let _ = controller.SetIsVisible(visible);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn attach_webview_recovery(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND,
+        ProcessFailedEventHandler,
+    };
+
+    let app_handle = app.clone();
+    let _ = window.with_webview(move |wv| {
+        let controller = wv.controller();
+        unsafe {
+            let Ok(core) = controller.CoreWebView2() else {
+                return;
+            };
+            let mut token = 0i64;
+            let handler = ProcessFailedEventHandler::create(Box::new(move |webview, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(args) = args {
+                    unsafe {
+                        let _ = args.ProcessFailedKind(&mut kind);
+                    }
+                }
+                let recovery = classify_process_failure(kind.0);
+                eprintln!(
+                    "webview2 process failed: kind={} action={recovery:?}",
+                    kind.0
+                );
+
+                let Some(health) = app_handle.try_state::<MainWindowHealth>() else {
+                    return Ok(());
+                };
+                match recovery {
+                    ProcessFailureRecovery::Ignore => {}
+                    ProcessFailureRecovery::Reload => {
+                        if !health.visible.load(Ordering::Acquire) {
+                            // Defer reload until shown so a hidden tray window
+                            // does not churn GPU/RAM under memory pressure.
+                            health.needs_reload.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        if health.allow_recovery(Instant::now()) {
+                            if let Some(wv) = webview {
+                                if let Err(err) = unsafe { wv.Reload() } {
+                                    eprintln!(
+                                        "webview2 reload after process failure failed: {err}"
+                                    );
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "webview2 auto-recovery throttled after repeated failures"
+                            );
+                        }
+                    }
+                    ProcessFailureRecovery::RecreateWindow => {
+                        if health.allow_recovery(Instant::now())
+                            && !health.recreating.swap(true, Ordering::AcqRel)
+                        {
+                            let handle = app_handle.clone();
+                            let _ = app_handle.run_on_main_thread(move || {
+                                if let Some(win) = handle.get_webview_window("main") {
+                                    if win.destroy().is_err() {
+                                        recreate_main_window_now(&handle);
+                                    }
+                                } else {
+                                    recreate_main_window_now(&handle);
+                                }
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            if let Err(err) = core.add_ProcessFailed(&handler, &mut token) {
+                eprintln!("failed to register WebView2 ProcessFailed handler: {err}");
+            }
+        }
+    });
 }
 
 /// Short status-line label for a connection state.
@@ -291,5 +589,44 @@ mod tests {
             Some("x.ts.net".into())
         );
         assert_eq!(fqdn_of(&ConnectionState::Stopped), None);
+    }
+
+    #[test]
+    fn process_failure_classification_matches_webview2_recovery_policy() {
+        assert_eq!(
+            classify_process_failure(0),
+            ProcessFailureRecovery::RecreateWindow
+        );
+        for kind in [1, 2, 3, 6] {
+            assert_eq!(
+                classify_process_failure(kind),
+                ProcessFailureRecovery::Reload
+            );
+        }
+        for kind in [4, 5, 7, 8, 9, 99] {
+            assert_eq!(
+                classify_process_failure(kind),
+                ProcessFailureRecovery::Ignore
+            );
+        }
+    }
+
+    #[test]
+    fn process_recovery_guard_enforces_cooldown_window_and_reset() {
+        let mut guard = ProcessRecoveryGuard::default();
+        let t0 = Instant::now();
+        assert!(guard.allow(t0));
+        // Cooldown blocks rapid duplicate callbacks.
+        assert!(!guard.allow(t0 + Duration::from_secs(1)));
+
+        let mut t = t0;
+        for _ in 1..MAX_RECOVERIES_PER_WINDOW {
+            t += RECOVERY_COOLDOWN;
+            assert!(guard.allow(t));
+        }
+        // Further failures within the same window are throttled.
+        assert!(!guard.allow(t + RECOVERY_COOLDOWN));
+        // Once the window expires, recovery is allowed again.
+        assert!(guard.allow(t0 + RECOVERY_WINDOW + Duration::from_secs(1)));
     }
 }
