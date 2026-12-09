@@ -2,16 +2,21 @@
 //! URL, probes it through the public tunnel with bounded retries, and reports
 //! errors that never echo the capability token or its URL path.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// Marker header the bridge must return on the public health endpoint.
 const HEALTH_MARKER_HEADER: &str = "x-mcp-bridge-health";
 
-/// Per-attempt timeout for the public health probe. Funnel health is a tiny
-/// 204 response, so a multi-second connect stall should fail fast and let the
-/// next attempt / IPv4 fallback take over.
-const REQUEST_TIMEOUT_SECS: u64 = 2;
+/// Timeout for the initial unpinned probe using system DNS. Kept short so a
+/// stalled MagicDNS CGNAT (`100.64.0.0/10`) or broken IPv6 path hands off to
+/// the global-IP pinned client quickly.
+const DIRECT_REQUEST_TIMEOUT_SECS: u64 = 3;
+
+/// Per-attempt timeout for pinned/retry public health probes and passive
+/// monitoring. A cold TLS 1.3 handshake through Tailscale Funnel ingress and
+/// DERP/VPN relays regularly takes 3-7s, so a 2s cutoff aborted healthy probes.
+const REQUEST_TIMEOUT_SECS: u64 = 8;
 
 /// Delays (ms) between five total probe attempts. The first probe is always
 /// immediate; these four waits total only 1.5s instead of the old 5.5s.
@@ -23,25 +28,31 @@ pub const RETRY_DELAYS_MS: [u64; 4] = [100, 200, 400, 800];
 /// budget gave up right there, so the first start failed while a manual Retry
 /// (clicked seconds later) succeeded. Success still returns on the first good
 /// probe, so a warm start is never slowed down.
-const VERIFY_TOTAL_DEADLINE_SECS: u64 = 20;
+const VERIFY_TOTAL_DEADLINE_SECS: u64 = 30;
 
 /// Delay between slow-tail probes once the fast schedule is exhausted.
 const TAIL_PROBE_DELAY_MS: u64 = 1_000;
 
 /// Re-run DNS fallback resolution at most this often while probes keep
-/// failing with connection errors and no usable IPv4 pin is known (a fresh
+/// failing with connection errors and no usable public IP pin is known (a fresh
 /// funnel name may appear on DoH resolvers later than on none).
 const RESOLVE_RETRY_SECS: u64 = 3;
 
+/// Re-resolve DoH at most this often once a public pin is already known, in
+/// case Tailscale updates the Funnel ingress records mid-startup.
+const RESOLVE_REFRESH_PINNED_SECS: u64 = 10;
+
 /// DNS-over-HTTPS JSON resolvers tried in order when the system resolver
-/// yields no usable IPv4 address for the funnel host.
+/// yields no usable public address for the funnel host.
 const DOH_ENDPOINTS: [&str; 2] = [
     "https://dns.google/resolve",
     "https://cloudflare-dns.com/dns-query",
 ];
 
-/// Per-attempt timeout for a DoH lookup.
-const DOH_TIMEOUT_SECS: u64 = 3;
+/// Per-attempt timeout for a DoH lookup. Both resolvers race concurrently, so
+/// a 6s ceiling adds zero latency on fast networks while surviving slower VPN
+/// links instead of dropping back to non-global MagicDNS addresses.
+const DOH_TIMEOUT_SECS: u64 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HealthError {
@@ -132,28 +143,70 @@ async fn first_probe_with_background_resolution(
 
 /// A passive, single-attempt public health measurement. Unlike startup
 /// verification this never retries, changes state, or follows redirects.
-/// It uses the manager's already verified capability URL only.
+/// It uses the manager's already verified capability URL only, pinning to
+/// globally routable ingress addresses so local Tailscale MagicDNS CGNAT IPs
+/// (`100.64.0.0/10`) do not cause false `network` failures against FunnelOnly.
 pub async fn monitor_public_health(fqdn: &str, endpoint: &str) -> (crate::usage::monitor::ProbeOutcome, u64) {
     use crate::usage::monitor::ProbeOutcome as P;
-    let started=Instant::now();
-    let result=async {
-        let parsed=url::Url::parse(endpoint).map_err(|_|P::InvalidEndpoint)?;
-        if parsed.scheme()!="https" || parsed.host_str()!=Some(fqdn) || parsed.port().is_some()
-            || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(P::InvalidEndpoint);
+    let parsed = match url::Url::parse(endpoint) {
+        Ok(p) => p,
+        Err(_) => return (P::InvalidEndpoint, 0),
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some(fqdn)
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return (P::InvalidEndpoint, 0);
+    }
+    let Some(mut parts) = parsed.path_segments() else {
+        return (P::InvalidEndpoint, 0);
+    };
+    let Some(capability) = parts.next() else {
+        return (P::InvalidEndpoint, 0);
+    };
+    if capability.is_empty()
+        || !capability
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || parts.next() != Some("mcp")
+        || parts.next().is_some()
+    {
+        return (P::InvalidEndpoint, 0);
+    }
+    let Ok(url) = health_url(fqdn, capability) else {
+        return (P::InvalidEndpoint, 0);
+    };
+    let addrs = resolve_probe_addrs(fqdn).await;
+    let started = Instant::now();
+    let result = async {
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none());
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(fqdn, &addrs);
         }
-        let mut parts=parsed.path_segments().ok_or(P::InvalidEndpoint)?;
-        let capability=parts.next().ok_or(P::InvalidEndpoint)?;
-        if capability.is_empty() || !capability.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
-            || parts.next()!=Some("mcp") || parts.next().is_some() {return Err(P::InvalidEndpoint);}
-        let url=health_url(fqdn,capability).map_err(|_|P::InvalidEndpoint)?;
-        let client=reqwest::Client::builder().timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|P::Network)?;
-        let response=client.get(url).send().await.map_err(|e|if e.is_timeout(){P::Timeout}else{P::Network})?;
-        if response.status()!=reqwest::StatusCode::NO_CONTENT {return Err(P::HttpError);}
-        if response.headers().get(HEALTH_MARKER_HEADER)!=Some(&reqwest::header::HeaderValue::from_static("ok")) {return Err(P::InvalidMarker);}
+        let client = builder.build().map_err(|_| P::Network)?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| if e.is_timeout() { P::Timeout } else { P::Network })?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err(P::HttpError);
+        }
+        if response.headers().get(HEALTH_MARKER_HEADER)
+            != Some(&reqwest::header::HeaderValue::from_static("ok"))
+        {
+            return Err(P::InvalidMarker);
+        }
         Ok(P::Ok)
-    }.await;
-    (result.unwrap_or_else(|p|p),started.elapsed().as_millis() as u64)
+    }
+    .await;
+    (result.unwrap_or_else(|p| p), started.elapsed().as_millis() as u64)
 }
 
 /// Maps a reqwest failure to a token-free error kind string. Never embeds the
@@ -195,6 +248,15 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
     )
 }
 
+/// True only for globally routable IPv6 unicast (`2000::/3`), rejecting
+/// documentation (`2001:db8::/32`), IETF protocol assignments (`2001::/23`),
+/// unique-local (including Tailscale `fd7a:...`), link-local, loopback, and
+/// multicast ranges.
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || (s[1] & 0xfe00) == 0x0000))
+}
+
 /// Extracts globally routable IPv4 addresses from a DoH JSON response (the
 /// RFC 8484-style JSON served by Google/Cloudflare). Non-A answers, malformed
 /// data, and non-global addresses (loopback, private, CGNAT, reserved) are
@@ -215,33 +277,59 @@ fn parse_doh_ipv4(body: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// One DoH A-record lookup against `endpoint` (e.g. `https://dns.google/resolve`).
-async fn doh_lookup_v4(client: &reqwest::Client, endpoint: &str, fqdn: &str) -> Vec<Ipv4Addr> {
+/// Extracts globally routable IPv6 addresses from a DoH JSON AAAA response.
+fn parse_doh_ipv6(body: &str) -> Vec<Ipv6Addr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = value.get("Answer").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    answers
+        .iter()
+        .filter(|a| a.get("type").and_then(serde_json::Value::as_u64) == Some(28))
+        .filter_map(|a| a.get("data").and_then(serde_json::Value::as_str))
+        .filter_map(|s| s.parse::<Ipv6Addr>().ok())
+        .filter(|ip| is_global_v6(*ip))
+        .collect()
+}
+
+/// One DoH lookup against `endpoint` (e.g. `https://dns.google/resolve`).
+async fn doh_query(client: &reqwest::Client, endpoint: &str, fqdn: &str, rr_type: &str) -> Option<String> {
     // `fqdn` is pre-validated by `health_url` (no whitespace, slashes, or
     // query metacharacters), so interpolating it into the query is safe.
-    let url = format!("{endpoint}?name={fqdn}&type=A");
-    let Ok(response) = client
+    let url = format!("{endpoint}?name={fqdn}&type={rr_type}");
+    let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/dns-json")
         .send()
         .await
-    else {
-        return Vec::new();
-    };
-    let Ok(body) = response.text().await else {
-        return Vec::new();
-    };
-    parse_doh_ipv4(&body)
+        .ok()?;
+    response.text().await.ok()
 }
 
-/// Races two IPv4 resolver futures and returns the first non-empty answer. If
+async fn doh_lookup_v4(client: &reqwest::Client, endpoint: &str, fqdn: &str) -> Vec<Ipv4Addr> {
+    doh_query(client, endpoint, fqdn, "A")
+        .await
+        .map(|body| parse_doh_ipv4(&body))
+        .unwrap_or_default()
+}
+
+async fn doh_lookup_v6(client: &reqwest::Client, endpoint: &str, fqdn: &str) -> Vec<Ipv6Addr> {
+    doh_query(client, endpoint, fqdn, "AAAA")
+        .await
+        .map(|body| parse_doh_ipv6(&body))
+        .unwrap_or_default()
+}
+
+/// Races two resolver futures and returns the first non-empty answer. If
 /// the first completed resolver has no usable addresses, wait only for the
 /// other one. This keeps a slow/unreachable DoH provider off the fallback
 /// critical path without sacrificing the second-provider safety net.
-async fn first_nonempty_ipv4<A, B>(a: A, b: B) -> Vec<Ipv4Addr>
+async fn first_nonempty<T, A, B>(a: A, b: B) -> Vec<T>
 where
-    A: std::future::Future<Output = Vec<Ipv4Addr>>,
-    B: std::future::Future<Output = Vec<Ipv4Addr>>,
+    A: std::future::Future<Output = Vec<T>>,
+    B: std::future::Future<Output = Vec<T>>,
 {
     tokio::pin!(a);
     tokio::pin!(b);
@@ -256,18 +344,24 @@ where
 }
 
 /// Resolves probe targets for `fqdn`: global IPv4 addresses from the system
-/// resolver first, then DoH fallback. Empty means "no pin" — the caller falls
-/// back to the client's own resolution. Pinning exists because some ISP
-/// resolvers answer AAAA-only for `*.ts.net`, which strands the probe on an
-/// IPv6 path the machine may not have.
+/// resolver first, then DoH A-record fallback, then global IPv6 fallback if no
+/// IPv4 address is available. Empty means "no pin" — the caller falls back to
+/// the client's own resolution. Pinning defeats local MagicDNS (`100.64.0.0/10`
+/// refused by `FunnelOnly`) and ISP resolvers that answer AAAA-only for `*.ts.net`.
 async fn resolve_probe_addrs(fqdn: &str) -> Vec<SocketAddr> {
+    if fqdn.parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let mut sys_v6 = Vec::new();
     if let Ok(addrs) = tokio::net::lookup_host((fqdn, 443)).await {
-        let v4: Vec<SocketAddr> = addrs
-            .filter(|a| match a {
-                SocketAddr::V4(v4) => is_global_v4(*v4.ip()),
-                SocketAddr::V6(_) => false,
-            })
-            .collect();
+        let mut v4 = Vec::new();
+        for a in addrs {
+            match a {
+                SocketAddr::V4(addr) if is_global_v4(*addr.ip()) => v4.push(SocketAddr::V4(addr)),
+                SocketAddr::V6(addr) if is_global_v6(*addr.ip()) => sys_v6.push(SocketAddr::V6(addr)),
+                _ => {}
+            }
+        }
         if !v4.is_empty() {
             return v4;
         }
@@ -276,23 +370,40 @@ async fn resolve_probe_addrs(fqdn: &str) -> Vec<SocketAddr> {
         .timeout(Duration::from_secs(DOH_TIMEOUT_SECS))
         .build()
     else {
-        return Vec::new();
+        return sys_v6;
     };
-    let found = first_nonempty_ipv4(
+    let found_v4 = first_nonempty(
         doh_lookup_v4(&doh_client, DOH_ENDPOINTS[0], fqdn),
         doh_lookup_v4(&doh_client, DOH_ENDPOINTS[1], fqdn),
     )
     .await;
-    found
-        .into_iter()
-        .map(|ip| SocketAddr::from((ip, 443)))
-        .collect()
+    if !found_v4.is_empty() {
+        return found_v4
+            .into_iter()
+            .map(|ip| SocketAddr::from((ip, 443)))
+            .collect();
+    }
+    if !sys_v6.is_empty() {
+        return sys_v6;
+    }
+    first_nonempty(
+        doh_lookup_v6(&doh_client, DOH_ENDPOINTS[0], fqdn),
+        doh_lookup_v6(&doh_client, DOH_ENDPOINTS[1], fqdn),
+    )
+    .await
+    .into_iter()
+    .map(|ip| SocketAddr::from((ip, 443)))
+    .collect()
 }
 
-/// Builds a probe client, optionally pinning `fqdn` to known-global IPv4
-/// addresses (defeats ISP resolvers that answer AAAA-only for `*.ts.net`).
-fn probe_client(fqdn: &str, pin: Option<&[SocketAddr]>) -> Result<reqwest::Client, HealthError> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
+/// Builds a probe client with `timeout`, optionally pinning `fqdn` to
+/// known-global addresses.
+fn probe_client(
+    fqdn: &str,
+    pin: Option<&[SocketAddr]>,
+    timeout: Duration,
+) -> Result<reqwest::Client, HealthError> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
     if let Some(addrs) = pin {
         builder = builder.resolve_to_addrs(fqdn, addrs);
     }
@@ -301,20 +412,43 @@ fn probe_client(fqdn: &str, pin: Option<&[SocketAddr]>) -> Result<reqwest::Clien
     })
 }
 
+/// Runs `try_once` bounded by `budget` so a slow retry never overruns the
+/// outer verification deadline.
+async fn try_once_bounded(
+    client: &reqwest::Client,
+    url: &url::Url,
+    budget: Duration,
+) -> Result<(), HealthError> {
+    tokio::time::timeout(budget, try_once(client, url))
+        .await
+        .unwrap_or_else(|_| {
+            Err(HealthError::Request(
+                "request to public health endpoint failed: timeout".into(),
+            ))
+        })
+}
+
 /// Verifies the public Funnel health endpoint for an already-constructed URL.
 ///
-/// Schedule: one immediate probe (with background IPv4 fallback resolution),
-/// four fast retries, then a one-second slow tail up to `deadline`. A
-/// connection-type failure re-runs DNS fallback (bounded by
-/// [`RESOLVE_RETRY_SECS`]) so a funnel name that shows up on resolvers late is
-/// still picked up without a manual retry.
+/// Schedule: one immediate probe (with background global-IP fallback
+/// resolution), four fast retries, then a one-second slow tail up to
+/// `deadline`. Retries use [`REQUEST_TIMEOUT_SECS`] (clamped to remaining
+/// deadline) and rotate across multiple resolved ingress IPs on connection
+/// failures so a single stalled ingress node does not poison every attempt.
 async fn verify_url(url: &url::Url, fqdn: &str, deadline: Duration) -> Result<(), HealthError> {
-    let direct_client = probe_client(fqdn, None)?;
+    let min_attempt = Duration::from_millis(200);
+    let direct_timeout = Duration::from_secs(DIRECT_REQUEST_TIMEOUT_SECS)
+        .min(deadline)
+        .max(min_attempt);
+    let retry_timeout = Duration::from_secs(REQUEST_TIMEOUT_SECS)
+        .min(deadline)
+        .max(min_attempt);
+    let direct_client = probe_client(fqdn, None, direct_timeout)?;
 
     // DNS fallback used to block the happy path before the first request. Run
     // it concurrently instead: if ordinary HTTPS works, Online can be reached
-    // immediately; if it fails (notably AAAA-only/broken IPv6 networks), the
-    // already-running resolver supplies global IPv4 addresses for retries.
+    // immediately; if it fails (MagicDNS CGNAT or broken IPv6), the
+    // already-running resolver supplies global ingress addresses for retries.
     let fqdn_owned = fqdn.to_string();
     let resolver = tokio::spawn(async move { resolve_probe_addrs(&fqdn_owned).await });
     let (first, resolved) =
@@ -324,25 +458,40 @@ async fn verify_url(url: &url::Url, fqdn: &str, deadline: Duration) -> Result<()
         Err(e) => e,
     };
 
-    let mut client = match resolved.filter(|addrs| !addrs.is_empty()) {
-        Some(addrs) => probe_client(fqdn, Some(&addrs))?,
-        None => direct_client,
-    };
+    let mut pinned_addrs = resolved.unwrap_or_default();
+    let mut client = probe_client(
+        fqdn,
+        (!pinned_addrs.is_empty()).then_some(pinned_addrs.as_slice()),
+        retry_timeout,
+    )?;
     let mut last_resolve = Instant::now();
     let started = Instant::now();
 
-    // A connect-type failure may mean the fallback resolution came back
-    // empty (transient DoH failure, late DNS propagation of a fresh funnel
-    // name) — re-resolve on a bounded cadence and re-pin the client.
+    // On a connection-type failure:
+    // - if unpinned, re-run DoH every RESOLVE_RETRY_SECS for late propagation;
+    // - if pinned, rotate ingress IPs between attempts (reqwest tries the first
+    //   address first on TLS/connect failures) and refresh DoH occasionally.
     macro_rules! maybe_repin {
         () => {
-            if matches!(last, HealthError::Request(_))
-                && last_resolve.elapsed() >= Duration::from_secs(RESOLVE_RETRY_SECS)
-            {
-                last_resolve = Instant::now();
-                let addrs = resolve_probe_addrs(fqdn).await;
-                if !addrs.is_empty() {
-                    client = probe_client(fqdn, Some(&addrs))?;
+            if matches!(last, HealthError::Request(_)) {
+                let refresh_cadence = if pinned_addrs.is_empty() {
+                    Duration::from_secs(RESOLVE_RETRY_SECS)
+                } else {
+                    Duration::from_secs(RESOLVE_REFRESH_PINNED_SECS)
+                };
+                let prev = pinned_addrs.clone();
+                if last_resolve.elapsed() >= refresh_cadence {
+                    last_resolve = Instant::now();
+                    let fresh = resolve_probe_addrs(fqdn).await;
+                    if !fresh.is_empty() {
+                        pinned_addrs = fresh;
+                    }
+                }
+                if pinned_addrs.len() > 1 && pinned_addrs.first() == prev.first() {
+                    pinned_addrs.rotate_left(1);
+                }
+                if !pinned_addrs.is_empty() && pinned_addrs != prev {
+                    client = probe_client(fqdn, Some(&pinned_addrs), retry_timeout)?;
                 }
             }
         };
@@ -350,7 +499,11 @@ async fn verify_url(url: &url::Url, fqdn: &str, deadline: Duration) -> Result<()
 
     for delay_ms in RETRY_DELAYS_MS {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        match try_once(&client, url).await {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match try_once_bounded(&client, url, remaining).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = e;
@@ -363,10 +516,11 @@ async fn verify_url(url: &url::Url, fqdn: &str, deadline: Duration) -> Result<()
     // failing and requiring a manual Retry.
     while started.elapsed() < deadline {
         tokio::time::sleep(Duration::from_millis(TAIL_PROBE_DELAY_MS)).await;
-        if started.elapsed() >= deadline {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             break;
         }
-        match try_once(&client, url).await {
+        match try_once_bounded(&client, url, remaining).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = e;
@@ -569,10 +723,58 @@ mod tests {
             vec![fast_ip]
         };
 
-        let got = tokio::time::timeout(Duration::from_millis(500), first_nonempty_ipv4(slow, fast))
+        let got = tokio::time::timeout(Duration::from_millis(500), first_nonempty(slow, fast))
             .await
             .expect("fast DoH resolver should win immediately");
         assert_eq!(got, vec![fast_ip]);
+    }
+
+    #[test]
+    fn doh_parse_v6_keeps_only_global_aaaa_records() {
+        let body = r#"{
+            "Status": 0,
+            "Answer": [
+                {"name": "x.ts.net", "type": 28, "data": "2403:2500:400:20::25a"},
+                {"name": "x.ts.net", "type": 28, "data": "fd7a:115c:a1e0::c901:80c2"},
+                {"name": "x.ts.net", "type": 28, "data": "::1"},
+                {"name": "x.ts.net", "type": 28, "data": "fe80::1"},
+                {"name": "x.ts.net", "type": 28, "data": "2001:db8::1"},
+                {"name": "x.ts.net", "type": 1, "data": "103.84.155.153"}
+            ]
+        }"#;
+        let ips = parse_doh_ipv6(body);
+        assert_eq!(
+            ips,
+            vec!["2403:2500:400:20::25a".parse::<Ipv6Addr>().unwrap()]
+        );
+    }
+
+    /// Regression: a Funnel probe over DERP/VPN relays regularly needs >2s for
+    /// TLS handshake + HTTP 204. The old 2s timeout aborted healthy probes on
+    /// every retry; retries must tolerate multi-second responses.
+    #[tokio::test]
+    async fn slow_healthy_funnel_probe_past_direct_timeout_succeeds() {
+        let handler = || async {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(HEALTH_MARKER_HEADER, "ok".parse().unwrap());
+            (axum::http::StatusCode::NO_CONTENT, headers)
+        };
+        let app = axum::Router::new().route("/abc/health", axum::routing::get(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = url::Url::parse(&format!("http://{addr}/abc/health")).unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            verify_url(&url, "127.0.0.1", Duration::from_secs(15)),
+        )
+        .await
+        .expect("verification should succeed within retry timeout");
+        assert!(result.is_ok(), "expected Online for 3.5s healthy probe, got {result:?}");
     }
 
     #[tokio::test]

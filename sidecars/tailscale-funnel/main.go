@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -23,6 +24,8 @@ import (
 	"mcp-gptweb/tailscale-funnel-sidecar/internal/bridge"
 	"mcp-gptweb/tailscale-funnel-sidecar/internal/events"
 
+	"tailscale.com/envknob"
+	"tailscale.com/net/tstun"
 	"tailscale.com/tsnet"
 )
 
@@ -136,11 +139,84 @@ func main() {
 	}
 }
 
+// shouldDisableDirectUDP reports whether tsnet should stay on DERP TCP rather
+// than upgrading Funnel ingress peers to direct UDP. On Windows, magicsock peer
+// MTU discovery is unimplemented while tsnet's gVisor IPv6 stack requires a
+// 1280-byte inner MTU (1360 bytes on the wire with IPv6+UDP+WireGuard headers).
+// Over a lower-MTU tunnel (e.g. Cloudflare WARP at 1280), tiny DISCO pings
+// succeed while full TLS certificate packets are silently blackholed.
+func shouldDisableDirectUDP(outboundMTU, wireMTU int, hasExplicitOverride bool) bool {
+	return !hasExplicitOverride && outboundMTU > 0 && outboundMTU < wireMTU
+}
+
+// minOutboundRouteMTU returns the smallest positive interface MTU used by the
+// host's IPv4/IPv6 routes to public addresses (0 if undetermined). UDP Dial
+// only queries the OS routing table without sending packets.
+func minOutboundRouteMTU() int {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return 0
+	}
+	mtuByIP := make(map[netip.Addr]int)
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.MTU <= 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if parsed, ok := netip.AddrFromSlice(ip); ok {
+				mtuByIP[parsed.Unmap()] = iface.MTU
+			}
+		}
+	}
+
+	minMTU := 0
+	for _, probe := range [][2]string{
+		{"udp4", "8.8.8.8:443"},
+		{"udp6", "[2001:4860:4860::8888]:443"},
+	} {
+		conn, err := net.Dial(probe[0], probe[1])
+		if err != nil {
+			continue
+		}
+		la, ok := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		if !ok {
+			continue
+		}
+		parsed, ok := netip.AddrFromSlice(la.IP)
+		if !ok {
+			continue
+		}
+		if mtu := mtuByIP[parsed.Unmap()]; mtu > 0 && (minMTU == 0 || mtu < minMTU) {
+			minMTU = mtu
+		}
+	}
+	return minMTU
+}
+
 func run(cfg *config, token string, out *events.Writer) error {
 	_ = out.Emit(events.Event{Type: "starting"})
 
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		return fmt.Errorf("creating state dir: %w", err)
+	}
+
+	wireMTU := int(tstun.DefaultWireMTU())
+	_, hasOverride := os.LookupEnv("TS_DEBUG_NEVER_DIRECT_UDP")
+	if mtu := minOutboundRouteMTU(); shouldDisableDirectUDP(mtu, wireMTU, hasOverride) {
+		envknob.Setenv("TS_DEBUG_NEVER_DIRECT_UDP", "1")
+		fmt.Fprintf(os.Stderr, "outbound route MTU %d < wire MTU %d; using DERP relay for Funnel reliability\n", mtu, wireMTU)
 	}
 
 	srv := &tsnet.Server{

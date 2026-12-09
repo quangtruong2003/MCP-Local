@@ -70,6 +70,31 @@ func TestStartHTTPServerReturnsOnlyAfterAcceptLoopIsReady(t *testing.T) {
 	}
 }
 
+func TestShouldDisableDirectUDP(t *testing.T) {
+	cases := []struct {
+		name        string
+		outboundMTU int
+		wireMTU     int
+		override    bool
+		want        bool
+	}{
+		{"warp_1280_below_1360", 1280, 1360, false, true},
+		{"just_below_wire_mtu", 1359, 1360, false, true},
+		{"exact_wire_mtu", 1360, 1360, false, false},
+		{"pppoe_wifi_1492", 1492, 1360, false, false},
+		{"standard_ethernet_1500", 1500, 1360, false, false},
+		{"unknown_zero_mtu", 0, 1360, false, false},
+		{"negative_mtu", -1, 1360, false, false},
+		{"explicit_env_override_respected", 1280, 1360, true, false},
+	}
+	for _, c := range cases {
+		if got := shouldDisableDirectUDP(c.outboundMTU, c.wireMTU, c.override); got != c.want {
+			t.Errorf("%s: shouldDisableDirectUDP(%d, %d, %v) = %v, want %v",
+				c.name, c.outboundMTU, c.wireMTU, c.override, got, c.want)
+		}
+	}
+}
+
 type errString string
 
 func (e errString) Error() string { return string(e) }
